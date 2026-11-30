@@ -97,8 +97,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             startedAt = now
             if (!this.landing) campaign = null
         }
-        // An event timestamped before the latest activity, such as a delayed launch event, keeps it.
-        lastActivityAt = if (isActive && last != null) maxOf(last, now) else now
+        lastActivityAt = now
         if (landing != null) campaign = landing
         this.landing = false
         save()

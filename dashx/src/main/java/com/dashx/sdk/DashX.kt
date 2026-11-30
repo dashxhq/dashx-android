@@ -1741,8 +1741,15 @@ class DashX {
          * link's campaign are one step, as in the web SDK, so a concurrent link can't swap campaigns.
          */
         private fun trackDeepLink(uri: Uri, data: HashMap<String, String>) {
+            val landing = CampaignSession.campaignFromUrl(uri.toString())
+            if (!isConfigured()) {
+                // track() drops the event, so it is no session activity; the link's campaign waits for the next event.
+                landing?.let { campaignSession.set(it) }
+                trackJob(EVENT_DEEP_LINK_OPENED, data)
+                return
+            }
             val now = System.currentTimeMillis()
-            val campaign = campaignSession.touch(now, landing = CampaignSession.campaignFromUrl(uri.toString()))
+            val campaign = campaignSession.touch(now, landing = landing)
             trackJob(EVENT_DEEP_LINK_OPENED, data, occurredAt = now, campaignSnapshot = CampaignSnapshot(campaign))
         }
 
