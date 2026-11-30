@@ -118,7 +118,7 @@ class EventQueueTest {
         val queue = EventQueue.shared()
         queue.configure(prefs)
         val replayed = CompletableDeferred<DashXCampaign?>()
-        queue.campaignTrackFunction = { _, _, _, _, _, c ->
+        queue.setTrackFunctions { _, _, _, _, _, c ->
             replayed.complete(c)
             true
         }
@@ -135,13 +135,28 @@ class EventQueueTest {
         val queue = EventQueue.shared()
         queue.configure(prefs)
         val replayed = CompletableDeferred<Pair<String, DashXCampaign?>>()
-        queue.campaignTrackFunction = { event, _, _, _, _, c ->
+        queue.setTrackFunctions { event, _, _, _, _, c ->
             replayed.complete(event to c)
             true
         }
         queue.flush()
 
         assertEquals("legacy" to null, withTimeout(5000) { replayed.await() })
+    }
+
+    @Test
+    fun trackFunctionSetAfterTheSdks_stillReplays() = runBlocking {
+        val queue = EventQueue.shared()
+        queue.setTrackFunctions { _, _, _, _, _, _ -> fail("the caller's trackFunction must win"); true }
+        val replayed = CompletableDeferred<String>()
+        queue.trackFunction = { event, _, _, _, _ ->
+            replayed.complete(event)
+            true
+        }
+
+        queue.enqueueWithCampaign("custom", null, null, null, 1L, DashXCampaign(source = "ads"))
+
+        assertEquals("custom", withTimeout(5000) { replayed.await() })
     }
 
     @Test

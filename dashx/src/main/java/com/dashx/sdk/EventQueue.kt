@@ -89,8 +89,27 @@ class EventQueue private constructor() {
      */
     var trackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
 
-    /** Used in place of [trackFunction] when set, so a replayed event keeps its campaign. Set by [DashX.configure]. */
-    internal var campaignTrackFunction: (suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean)? = null
+    /** The [trackFunction] [setTrackFunctions] installed, replaced by [campaignTrackFunction] on replay. */
+    private var defaultTrackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
+
+    /** Replays with the event's campaign while [trackFunction] is still the one [setTrackFunctions] installed. */
+    private var campaignTrackFunction: (suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean)? = null
+
+    /**
+     * Installs the SDK's replay. [trackFunction] stays public and in charge: a caller that later
+     * replaces or clears it gets the five-parameter replay it had before campaigns.
+     */
+    internal fun setTrackFunctions(
+        withCampaign: suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean
+    ) {
+        val plain: suspend (String, String?, String?, String?, Long) -> Boolean =
+            { event, dataJson, accountUid, accountAnonymousUid, enqueuedAt ->
+                withCampaign(event, dataJson, accountUid, accountAnonymousUid, enqueuedAt, null)
+            }
+        campaignTrackFunction = withCampaign
+        defaultTrackFunction = plain
+        trackFunction = plain
+    }
 
     /** Must be called once from [DashX.configure] to enable persistence. */
     fun configure(context: Context) {
@@ -195,18 +214,18 @@ class EventQueue private constructor() {
                 continue
             }
 
-            val withCampaign = campaignTrackFunction
             val fn = trackFunction
-            if (withCampaign == null && fn == null) {
+            if (fn == null) {
                 DashXLog.e("EventQueue", "trackFunction not set, cannot flush")
                 return
             }
+            val withCampaign = campaignTrackFunction.takeIf { fn === defaultTrackFunction }
 
             val success = try {
                 if (withCampaign != null) {
                     withCampaign(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt, head.campaign)
                 } else {
-                    fn!!(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
+                    fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
                 }
             } catch (_: Throwable) {
                 false

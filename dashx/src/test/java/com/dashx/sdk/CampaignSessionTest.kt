@@ -52,4 +52,17 @@ class CampaignSessionTest {
         assertNull(CampaignSession.campaignFromUrl("https://example.com/path?ref=home#utm_source=x"))
         assertNull(CampaignSession.campaignFromUrl("https://example.com/path"))
     }
+
+    @Test
+    fun clearBeforeAttach_isKept() {
+        val prefs = InMemorySharedPreferences()
+        CampaignSession(prefs).set(spring, now = 0)
+
+        val session = CampaignSession()
+        session.clear()
+        session.attach(prefs)
+
+        assertNull(session.touch(minute))
+        assertNull(CampaignSession(prefs).touch(minute))
+    }
 }

@@ -36,6 +36,9 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     private var lastActivityAt: Long? = null
     private var campaign: DashXCampaign? = null
 
+    /** Set by any change, so [attach] keeps a change made before configure(), including a clear. */
+    private var changed = false
+
     init {
         load()
     }
@@ -45,7 +48,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     fun attach(preferences: SharedPreferences) {
         if (this.preferences === preferences) return
         this.preferences = preferences
-        if (lastActivityAt == null) load() else save()
+        if (changed) save() else load()
     }
 
     /** Records activity now and returns the campaign of the session that is active afterwards. */
@@ -102,6 +105,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     }
 
     private fun save() {
+        changed = true
         val prefs = preferences ?: return
         val campaign = campaign
         prefs.edit().apply {

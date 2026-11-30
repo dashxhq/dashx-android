@@ -406,7 +406,7 @@ class DashX {
         private fun configureEventQueue(context: Context) {
             val eventQueue = EventQueue.shared()
             eventQueue.configure(context)
-            eventQueue.campaignTrackFunction = { event, dataJson, queuedUid, queuedAnonymousUid, enqueuedAt, campaign ->
+            eventQueue.setTrackFunctions { event, dataJson, queuedUid, queuedAnonymousUid, enqueuedAt, campaign ->
                 try {
                     val snapshot = account.get()
                     val jsonData = dataJson?.let {
