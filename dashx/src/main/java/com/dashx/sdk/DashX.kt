@@ -413,7 +413,7 @@ class DashX {
                         Json.parseToJsonElement(it).jsonObject
                     }
                     // A replayed event keeps the campaign it was tracked with.
-                    val systemContext = SystemContextMapper.toSystemContextInput(
+                    val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
                         SystemContext.getInstance().fetchSystemContext(),
                         campaign
                     )
@@ -1432,7 +1432,7 @@ class DashX {
                     null.also { DashXLog.e(tag, "Dropping unserializable data for track event '$event': ${t.message}") }
                 }
                 val mutation = try {
-                    val systemContext = SystemContextMapper.toSystemContextInput(
+                    val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
                         SystemContext.getInstance().fetchSystemContext(),
                         campaign
                     )
@@ -1459,7 +1459,7 @@ class DashX {
                 executeMutation(mutation, onError = { error ->
                     val dataJsonStr = jsonData?.toString()
                     coroutineScope.launch {
-                        EventQueue.shared().enqueue(event, dataJsonStr, snapshot.uid, snapshot.anonymousUid, occurredAt, campaign)
+                        EventQueue.shared().enqueueWithCampaign(event, dataJsonStr, snapshot.uid, snapshot.anonymousUid, occurredAt, campaign)
                     }
                     onError?.invoke(error)
                 }) { result ->
@@ -1478,7 +1478,7 @@ class DashX {
             val jsonData =
                 data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
 
-            val systemContext = SystemContextMapper.toSystemContextInput(
+            val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
                 SystemContext.getInstance().fetchSystemContext(),
                 campaignSession.touch(System.currentTimeMillis())
             )

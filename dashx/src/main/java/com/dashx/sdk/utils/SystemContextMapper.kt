@@ -22,10 +22,10 @@ import org.json.JSONObject
 object SystemContextMapper {
 
     fun toSystemContextInput(json: JSONObject): SystemContextInput =
-        toSystemContextInput(json, optJsonObject(json, "campaign")?.let { campaignFrom(it) })
+        toSystemContextInputWithCampaign(json, optJsonObject(json, "campaign")?.let { campaignFrom(it) })
 
     /** As [toSystemContextInput], with the event's [campaign] in place of any in [json]. */
-    internal fun toSystemContextInput(json: JSONObject, campaign: DashXCampaign?): SystemContextInput {
+    internal fun toSystemContextInputWithCampaign(json: JSONObject, campaign: DashXCampaign?): SystemContextInput {
         return SystemContextInput(
             ipV4 = json.optString(SystemContextConstants.IPV4, ""),
             ipV6 = optStringOrAbsent(json, SystemContextConstants.IPV6),

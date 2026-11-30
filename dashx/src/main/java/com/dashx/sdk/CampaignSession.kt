@@ -13,7 +13,7 @@ import java.net.URLDecoder
  * every field, so an absent value is empty.
  */
 @Serializable
-data class DashXCampaign(
+internal data class DashXCampaign(
     val name: String = "",
     val source: String = "",
     val medium: String = "",

@@ -54,17 +54,30 @@ class EventQueue private constructor() {
         /** When track() was called, sent as the event's timestamp on replay. Named for the stored key. */
         val enqueuedAt: Long = System.currentTimeMillis(),
         var retryCount: Int = 0
-    ) {
-        /** The campaign the event was tracked with, sent again on replay. Outside the constructor to keep its signature. */
-        var campaign: DashXCampaign? = null
-    }
+    )
+
+    /**
+     * What the queue stores: [QueuedEvent]'s fields under the same keys, so queues saved by earlier
+     * versions still load, plus the campaign the event was tracked with. Internal so [QueuedEvent]
+     * keeps its public shape.
+     */
+    @Serializable
+    internal data class QueueRecord(
+        val event: String,
+        val dataJson: String? = null,
+        val accountUid: String? = null,
+        val accountAnonymousUid: String? = null,
+        val enqueuedAt: Long = System.currentTimeMillis(),
+        var retryCount: Int = 0,
+        val campaign: DashXCampaign? = null
+    )
 
     /**
      * Guards [pendingEvents], [scope], [retryJob], each event's retryCount and every disk write. Insertion,
      * eviction, the worker's removal and reload never interleave, and the last write is the latest state.
      */
     private val lock = Any()
-    private val pendingEvents = ArrayList<QueuedEvent>()
+    private val pendingEvents = ArrayList<QueueRecord>()
     private var scope = newScope()
     private var retryJob: Job? = null
     private var prefs: SharedPreferences? = null
@@ -100,11 +113,11 @@ class EventQueue private constructor() {
         accountAnonymousUid: String? = null,
         occurredAt: Long = System.currentTimeMillis()
     ) {
-        enqueue(event, dataJson, accountUid, accountAnonymousUid, occurredAt, null)
+        enqueueWithCampaign(event, dataJson, accountUid, accountAnonymousUid, occurredAt, null)
     }
 
     /** As [enqueue], with the campaign the event was tracked with. */
-    internal fun enqueue(
+    internal fun enqueueWithCampaign(
         event: String,
         dataJson: String?,
         accountUid: String?,
@@ -117,13 +130,14 @@ class EventQueue private constructor() {
                 pendingEvents.removeAt(0) // drop oldest (FIFO eviction)
             }
             pendingEvents.add(
-                QueuedEvent(
+                QueueRecord(
                     event = event,
                     dataJson = dataJson,
                     accountUid = accountUid,
                     accountAnonymousUid = accountAnonymousUid,
-                    enqueuedAt = occurredAt
-                ).also { it.campaign = campaign }
+                    enqueuedAt = occurredAt,
+                    campaign = campaign
+                )
             )
             saveToDisk()
             ensureFlushing()
@@ -223,7 +237,7 @@ class EventQueue private constructor() {
     private fun loadFromDisk() {
         val raw = prefs?.getString(PREFS_KEY_EVENTS, null) ?: return
         try {
-            val events = json.decodeFromString<List<QueuedEvent>>(raw)
+            val events = json.decodeFromString<List<QueueRecord>>(raw)
             pendingEvents.clear()
             pendingEvents.addAll(events)
         } catch (e: Throwable) {
