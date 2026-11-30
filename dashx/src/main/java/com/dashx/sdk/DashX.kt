@@ -1480,11 +1480,10 @@ class DashX {
             val jsonData =
                 data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
 
+            val fetchedContext = SystemContext.getInstance().fetchSystemContext()
+            // Read after the fetch, so a slow fetch can't make this event older than one tracked meanwhile.
             val now = System.currentTimeMillis()
-            val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
-                SystemContext.getInstance().fetchSystemContext(),
-                campaignSession.touch(now)
-            )
+            val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(fetchedContext, campaignSession.touch(now))
 
             val snapshot = account.get()
             val mutation = TrackEventMutation(
@@ -1667,13 +1666,15 @@ class DashX {
         internal fun trackNotificationNavigationOrPersist(
             context: Context,
             action: NavigationAction?,
-            notificationId: String?
+            notificationId: String?,
+            fallbackUrl: String? = null
         ) {
             val data = notificationNavigationData(action, notificationId)
             // The tap carries its link's campaign, also when onNotificationClicked handles the link itself.
             val landing = when (action) {
                 is NavigationAction.DeepLink -> CampaignSession.campaignFromUrl(action.url)
                 is NavigationAction.RichLanding -> CampaignSession.campaignFromUrl(action.url)
+                null -> fallbackUrl?.let { CampaignSession.campaignFromUrl(it) }
                 else -> null
             }
             val now = System.currentTimeMillis()
