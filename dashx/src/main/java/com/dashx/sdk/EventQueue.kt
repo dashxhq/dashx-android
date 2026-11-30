@@ -87,6 +87,7 @@ class EventQueue private constructor() {
      * The function used to replay events. Set by [DashX.configure].
      * Signature: (event, dataJson, accountUid, accountAnonymousUid, enqueuedAt) -> success
      */
+    @Volatile
     var trackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
 
     /**

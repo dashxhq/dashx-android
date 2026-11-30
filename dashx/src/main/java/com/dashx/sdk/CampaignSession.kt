@@ -1,9 +1,9 @@
 package com.dashx.android
 
+import android.content.Context
 import android.content.SharedPreferences
 import com.dashx.android.utils.DEFAULT_INSTANCE
 import com.dashx.android.utils.SHARED_PREFERENCES_PREFIX
-import com.dashx.android.utils.getBooleanOrDefault
 import com.dashx.android.utils.getLongOrDefault
 import com.dashx.android.utils.getStringOrNull
 import kotlinx.serialization.Serializable
@@ -31,8 +31,8 @@ internal class CampaignSnapshot(val campaign: DashXCampaign?)
 /**
  * Keeps a campaign for the rest of the session it was set in, with the web SDK's rules: a session
  * ends after 30 minutes without an event or 24 hours after it started, and a new campaign replaces
- * the old one. Saved to [SharedPreferences], as the web SDK saves it to localStorage, so restarting
- * the app inside the session keeps it.
+ * the old one. Saved to its own plain [SharedPreferences] file (see [preferences]), as the web SDK
+ * saves it to localStorage, so restarting the app inside the session keeps it.
  */
 internal class CampaignSession(private var preferences: SharedPreferences? = null) {
 
@@ -41,10 +41,11 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     private var campaign: DashXCampaign? = null
 
     /**
-     * [campaign] was set since the last event. The web SDK reads a landing page's utm_* at each
-     * event, so a campaign set between events belongs to the session the next event is in.
+     * When [campaign] was set, if no event has happened since. The web SDK reads a landing page's
+     * utm_* at each event, so a campaign set between events belongs to the session the next event
+     * is in, if that event comes within [IDLE_TIMEOUT_MS] of it.
      */
-    private var landing = false
+    private var landingSetAt: Long? = null
 
     /** Changes made before [attach], applied over the stored session once attached. */
     private var campaignChangedBeforeAttach = false
@@ -64,17 +65,17 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         } else {
             // No event before configure(): the stored session stands, with any early campaign change or end.
             val earlyCampaign = campaign
-            val earlyLanding = landing
+            val earlyLandingSetAt = landingSetAt
             load()
             if (pendingEnd) {
                 startedAt = null
                 lastActivityAt = null
                 campaign = null
-                landing = false
+                landingSetAt = null
             }
             if (campaignChangedBeforeAttach) {
                 campaign = earlyCampaign
-                landing = earlyLanding
+                landingSetAt = earlyLandingSetAt
             }
             if (pendingEnd || campaignChangedBeforeAttach) save()
         }
@@ -95,20 +96,22 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             now - last < IDLE_TIMEOUT_MS && now - started < MAX_LENGTH_MS
         if (!isActive) {
             startedAt = now
-            if (!this.landing) campaign = null
+            // A campaign set without an event in the idle timeout since is a visit that ended.
+            val setAt = landingSetAt
+            if (setAt == null || now - setAt >= IDLE_TIMEOUT_MS) campaign = null
         }
         lastActivityAt = now
         if (landing != null) campaign = landing
-        this.landing = false
+        landingSetAt = null
         save()
         return campaign
     }
 
     /** Sets the campaign for the next event's session; it is not an event, so no session times change. */
     @Synchronized
-    fun set(campaign: DashXCampaign) {
+    fun set(campaign: DashXCampaign, now: Long) {
         this.campaign = campaign
-        landing = true
+        landingSetAt = now
         if (preferences == null) campaignChangedBeforeAttach = true
         save()
     }
@@ -116,7 +119,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     @Synchronized
     fun clear() {
         campaign = null
-        landing = false
+        landingSetAt = null
         if (preferences == null) campaignChangedBeforeAttach = true
         save()
     }
@@ -127,7 +130,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         startedAt = null
         lastActivityAt = null
         campaign = null
-        landing = false
+        landingSetAt = null
         if (preferences == null) pendingEnd = true
         save()
     }
@@ -144,28 +147,40 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             term = prefs.getStringOrNull(KEY_TERM) ?: "",
             content = prefs.getStringOrNull(KEY_CONTENT) ?: ""
         ).takeUnless { it.isEmpty() }
-        landing = campaign != null && prefs.getBooleanOrDefault(KEY_LANDING, false)
+        landingSetAt = prefs.getLongOrDefault(KEY_LANDING_SET_AT, -1).takeIf { it >= 0 && campaign != null }
     }
 
+    /** Never throws: it runs on every event, including the crash event in the uncaught-exception handler. */
     private fun save() {
         val prefs = preferences ?: return
         val campaign = campaign
-        prefs.edit().apply {
-            startedAt?.let { putLong(KEY_STARTED_AT, it) } ?: remove(KEY_STARTED_AT)
-            lastActivityAt?.let { putLong(KEY_LAST_ACTIVITY_AT, it) } ?: remove(KEY_LAST_ACTIVITY_AT)
-            putString(KEY_NAME, campaign?.name)
-            putString(KEY_SOURCE, campaign?.source)
-            putString(KEY_MEDIUM, campaign?.medium)
-            putString(KEY_TERM, campaign?.term)
-            putString(KEY_CONTENT, campaign?.content)
-            putBoolean(KEY_LANDING, landing)
-        }.apply()
+        runCatching {
+            prefs.edit().apply {
+                startedAt?.let { putLong(KEY_STARTED_AT, it) } ?: remove(KEY_STARTED_AT)
+                lastActivityAt?.let { putLong(KEY_LAST_ACTIVITY_AT, it) } ?: remove(KEY_LAST_ACTIVITY_AT)
+                putString(KEY_NAME, campaign?.name)
+                putString(KEY_SOURCE, campaign?.source)
+                putString(KEY_MEDIUM, campaign?.medium)
+                putString(KEY_TERM, campaign?.term)
+                putString(KEY_CONTENT, campaign?.content)
+                landingSetAt?.let { putLong(KEY_LANDING_SET_AT, it) } ?: remove(KEY_LANDING_SET_AT)
+            }.apply()
+        }.onFailure { DashXLog.e("CampaignSession", "Failed to save the campaign session: ${it.message}") }
     }
 
     companion object {
         const val IDLE_TIMEOUT_MS = 30 * 60 * 1000L
 
         const val MAX_LENGTH_MS = 24 * 60 * 60 * 1000L
+
+        /**
+         * A plain file of its own: the session is not identity, and every event writes it, so it
+         * stays off the encrypted identity file's per-write crypto.
+         */
+        private const val PREFS_NAME = "com.dashx.android.campaign_session"
+
+        fun preferences(context: Context): SharedPreferences =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         private const val PREFIX = "$SHARED_PREFERENCES_PREFIX.$DEFAULT_INSTANCE.session"
         private const val KEY_STARTED_AT = "$PREFIX.started_at"
@@ -175,11 +190,11 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         private const val KEY_MEDIUM = "$PREFIX.campaign_medium"
         private const val KEY_TERM = "$PREFIX.campaign_term"
         private const val KEY_CONTENT = "$PREFIX.campaign_content"
-        private const val KEY_LANDING = "$PREFIX.campaign_landing"
+        private const val KEY_LANDING_SET_AT = "$PREFIX.campaign_landing_set_at"
 
         /** The campaign in [url]'s utm_* query parameters, or null when it has none. */
         fun campaignFromUrl(url: String): DashXCampaign? {
-            val query = url.substringBefore('#').substringAfter('?', "")
+            val query = url.trim().substringBefore('#').substringAfter('?', "")
             if (query.isEmpty()) return null
 
             // The first occurrence of a parameter wins, as with URLSearchParams.get().

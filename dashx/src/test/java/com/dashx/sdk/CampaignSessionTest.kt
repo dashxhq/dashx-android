@@ -14,7 +14,7 @@ class CampaignSessionTest {
         val prefs = InMemorySharedPreferences()
         val session = CampaignSession(prefs)
 
-        session.set(spring)
+        session.set(spring, 0)
         session.touch(0)
         assertEquals(spring, session.touch(29 * minute))
         // A restart inside the session keeps it.
@@ -26,9 +26,9 @@ class CampaignSessionTest {
         val day = CampaignSession.MAX_LENGTH_MS
         val summer = DashXCampaign(source = "ads")
         val busy = CampaignSession(InMemorySharedPreferences())
-        busy.set(spring)
+        busy.set(spring, 0)
         busy.touch(0)
-        busy.set(summer)
+        busy.set(summer, 0)
         var now = minute
         while (now + 20 * minute < day) {
             now += 20 * minute
@@ -37,7 +37,7 @@ class CampaignSessionTest {
         assertNull(busy.touch(day))
 
         // reset() ends the session.
-        session.set(spring)
+        session.set(spring, day)
         session.touch(day)
         session.end()
         assertNull(CampaignSession(prefs).touch(day + minute))
@@ -60,7 +60,7 @@ class CampaignSessionTest {
     fun campaignChangedBeforeAttach_keepsTheStoredSessionStart() {
         val prefs = InMemorySharedPreferences()
         val stored = CampaignSession(prefs)
-        stored.set(spring)
+        stored.set(spring, 0)
         var now = 0L
         while (now < CampaignSession.MAX_LENGTH_MS - 30 * minute) { stored.touch(now); now += 20 * minute }
 
@@ -68,7 +68,7 @@ class CampaignSessionTest {
         val session = CampaignSession()
         session.clear()
         val ads = DashXCampaign(source = "ads")
-        session.set(ads)
+        session.set(ads, now)
         session.attach(prefs)
 
         assertEquals(ads, session.touch(now))
@@ -80,7 +80,7 @@ class CampaignSessionTest {
     fun campaignSetBetweenEvents_isNotActivity_andGoesToTheNextEventsSession() {
         val session = CampaignSession(InMemorySharedPreferences())
         session.touch(0)
-        session.set(spring)
+        session.set(spring, 29 * minute)
         // The set at minute 29 is not an event, so the event at 31 starts a new session, with the campaign.
         assertEquals(spring, session.touch(31 * minute))
         assertEquals(spring, session.touch(55 * minute))
@@ -89,9 +89,18 @@ class CampaignSessionTest {
     }
 
     @Test
+    fun campaignSetWithoutAnEventInTheIdleTimeout_expires() {
+        val session = CampaignSession(InMemorySharedPreferences())
+        session.touch(0)
+        session.set(spring, 10 * minute)
+        // A bounced visit: no event for 30 minutes after the campaign was set, so the next session is organic.
+        assertNull(session.touch(10 * minute + CampaignSession.IDLE_TIMEOUT_MS))
+    }
+
+    @Test
     fun endBeforeAttach_endsTheStoredSession() {
         val prefs = InMemorySharedPreferences()
-        CampaignSession(prefs).apply { set(spring); touch(0) }
+        CampaignSession(prefs).apply { set(spring, 0); touch(0) }
 
         val session = CampaignSession()
         session.end()

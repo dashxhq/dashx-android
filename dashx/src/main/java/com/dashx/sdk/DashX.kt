@@ -375,7 +375,7 @@ class DashX {
             // [refreshSubscriptionDeviceInfo] synchronously, which would
             // otherwise issue an unauthenticated mutation.
             loadFromStorage()
-            campaignSession.attach(getDashXSharedPreferences(context))
+            campaignSession.attach(CampaignSession.preferences(context))
             createGraphqlClient()
             SystemContext.configure(context)
             configureEventQueue(context)
@@ -1480,9 +1480,10 @@ class DashX {
             val jsonData =
                 data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
 
+            val now = System.currentTimeMillis()
             val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
                 SystemContext.getInstance().fetchSystemContext(),
-                campaignSession.touch(System.currentTimeMillis())
+                campaignSession.touch(now)
             )
 
             val snapshot = account.get()
@@ -1492,7 +1493,7 @@ class DashX {
                     accountUid = snapshot.uid?.let { Optional.Present(it) } ?: Optional.Absent,
                     accountAnonymousUid = snapshot.anonymousUid?.let { Optional.Present(it) } ?: Optional.Absent,
                     data = jsonData?.let { Optional.Present(it) } ?: Optional.Absent,
-                    timestamp = Optional.Present(trackTimestamp(System.currentTimeMillis())),
+                    timestamp = Optional.Present(trackTimestamp(now)),
                     systemContext = Optional.Present(systemContext)
                 )
             )
@@ -1581,7 +1582,7 @@ class DashX {
                 term = term ?: "",
                 content = content ?: ""
             )
-            if (!campaign.isEmpty()) campaignSession.set(campaign)
+            if (!campaign.isEmpty()) campaignSession.set(campaign, System.currentTimeMillis())
         }
 
         /** Stops attributing events to the campaign set by [setCampaign] or [setCampaignFromUrl]. */
@@ -1596,7 +1597,7 @@ class DashX {
          */
         fun setCampaignFromUrl(url: String): Boolean {
             val campaign = CampaignSession.campaignFromUrl(url) ?: return false
-            campaignSession.set(campaign)
+            campaignSession.set(campaign, System.currentTimeMillis())
             return true
         }
 
@@ -1669,13 +1670,21 @@ class DashX {
             notificationId: String?
         ) {
             val data = notificationNavigationData(action, notificationId)
+            // The tap carries its link's campaign, also when onNotificationClicked handles the link itself.
+            val landing = when (action) {
+                is NavigationAction.DeepLink -> CampaignSession.campaignFromUrl(action.url)
+                is NavigationAction.RichLanding -> CampaignSession.campaignFromUrl(action.url)
+                else -> null
+            }
+            val now = System.currentTimeMillis()
             if (isConfigured()) {
-                track(EVENT_NOTIFICATION_NAVIGATED, data)
+                val campaign = campaignSession.touch(now, landing = landing)
+                trackJob(EVENT_NOTIFICATION_NAVIGATED, data, occurredAt = now, campaignSnapshot = CampaignSnapshot(campaign))
             } else {
                 DashXLog.d(tag, "DashX not configured; deferring notification-navigation event")
                 // The event keeps the campaign of the tap, as the web SDK's events keep theirs.
-                campaignSession.attach(getDashXSharedPreferences(context))
-                val campaign = campaignSession.touch(System.currentTimeMillis())
+                campaignSession.attach(CampaignSession.preferences(context))
+                val campaign = campaignSession.touch(now, landing = landing)
                 PendingNotificationTracker.enqueueEvent(context, EVENT_NOTIFICATION_NAVIGATED, data, campaign)
             }
         }
@@ -1744,7 +1753,7 @@ class DashX {
             val landing = CampaignSession.campaignFromUrl(uri.toString())
             if (!isConfigured()) {
                 // track() drops the event, so it is no session activity; the link's campaign waits for the next event.
-                landing?.let { campaignSession.set(it) }
+                landing?.let { campaignSession.set(it, System.currentTimeMillis()) }
                 trackJob(EVENT_DEEP_LINK_OPENED, data)
                 return
             }
@@ -1762,7 +1771,7 @@ class DashX {
                 DashXLog.d(tag, "DashX not configured; deferring deep-link event")
                 // Saved now, so the campaign outlives a process that ends before configure(), and
                 // kept with the event, as the web SDK's events keep the campaign they were tracked with.
-                campaignSession.attach(getDashXSharedPreferences(context))
+                campaignSession.attach(CampaignSession.preferences(context))
                 val campaign = campaignSession.touch(
                     System.currentTimeMillis(),
                     landing = CampaignSession.campaignFromUrl(uri.toString())
