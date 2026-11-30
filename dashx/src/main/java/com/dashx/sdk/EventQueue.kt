@@ -89,15 +89,18 @@ class EventQueue private constructor() {
      */
     var trackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
 
-    /** The [trackFunction] [setTrackFunctions] installed, replaced by [campaignTrackFunction] on replay. */
-    private var defaultTrackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
-
-    /** Replays with the event's campaign while [trackFunction] is still the one [setTrackFunctions] installed. */
-    private var campaignTrackFunction: (suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean)? = null
+    /**
+     * The campaign-aware callback behind each [trackFunction] [setTrackFunctions] installed, keyed
+     * by that function, so one read of [trackFunction] tells which replay to use.
+     */
+    private val campaignReplays = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<Any, suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean>()
+    )
 
     /**
-     * Installs the SDK's replay. [trackFunction] stays public and in charge: a caller that later
-     * replaces or clears it gets the five-parameter replay it had before campaigns.
+     * Installs the SDK's replay, which sends each event with its campaign. [trackFunction] stays
+     * public and in charge: a caller that later replaces or clears it gets the five-parameter
+     * replay it had before campaigns.
      */
     internal fun setTrackFunctions(
         withCampaign: suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean
@@ -106,8 +109,7 @@ class EventQueue private constructor() {
             { event, dataJson, accountUid, accountAnonymousUid, enqueuedAt ->
                 withCampaign(event, dataJson, accountUid, accountAnonymousUid, enqueuedAt, null)
             }
-        campaignTrackFunction = withCampaign
-        defaultTrackFunction = plain
+        campaignReplays[plain] = withCampaign
         trackFunction = plain
     }
 
@@ -219,7 +221,7 @@ class EventQueue private constructor() {
                 DashXLog.e("EventQueue", "trackFunction not set, cannot flush")
                 return
             }
-            val withCampaign = campaignTrackFunction.takeIf { fn === defaultTrackFunction }
+            val withCampaign = campaignReplays[fn]
 
             val success = try {
                 if (withCampaign != null) {

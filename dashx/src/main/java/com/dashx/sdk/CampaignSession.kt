@@ -36,8 +36,9 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     private var lastActivityAt: Long? = null
     private var campaign: DashXCampaign? = null
 
-    /** Set by any change, so [attach] keeps a change made before configure(), including a clear. */
-    private var changed = false
+    /** [clear] or [end] called before [attach], applied to the stored session once attached. */
+    private var pendingClear = false
+    private var pendingEnd = false
 
     init {
         load()
@@ -48,7 +49,22 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     fun attach(preferences: SharedPreferences) {
         if (this.preferences === preferences) return
         this.preferences = preferences
-        if (changed) save() else load()
+        if (lastActivityAt != null) {
+            save()
+        } else {
+            // No activity before configure(): the stored session stands, less any early clear or end.
+            load()
+            if (pendingEnd) {
+                startedAt = null
+                lastActivityAt = null
+            }
+            if (pendingEnd || pendingClear) {
+                campaign = null
+                save()
+            }
+        }
+        pendingClear = false
+        pendingEnd = false
     }
 
     /** Records activity now and returns the campaign of the session that is active afterwards. */
@@ -78,6 +94,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     @Synchronized
     fun clear() {
         campaign = null
+        if (preferences == null) pendingClear = true
         save()
     }
 
@@ -87,6 +104,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         startedAt = null
         lastActivityAt = null
         campaign = null
+        if (preferences == null) pendingEnd = true
         save()
     }
 
@@ -105,7 +123,6 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     }
 
     private fun save() {
-        changed = true
         val prefs = preferences ?: return
         val campaign = campaign
         prefs.edit().apply {

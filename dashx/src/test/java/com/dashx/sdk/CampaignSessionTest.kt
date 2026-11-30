@@ -54,15 +54,33 @@ class CampaignSessionTest {
     }
 
     @Test
-    fun clearBeforeAttach_isKept() {
+    fun clearBeforeAttach_isKept_andKeepsTheSession() {
         val prefs = InMemorySharedPreferences()
-        CampaignSession(prefs).set(spring, now = 0)
+        val stored = CampaignSession(prefs)
+        stored.set(spring, now = 0)
+        var now = 0L
+        while (now < CampaignSession.MAX_LENGTH_MS - 30 * minute) { now += 20 * minute; stored.touch(now) }
 
         val session = CampaignSession()
         session.clear()
         session.attach(prefs)
 
-        assertNull(session.touch(minute))
+        assertNull(session.touch(now + minute))
+        assertNull(CampaignSession(prefs).touch(now + minute))
+        // Still the session that started at 0, so it ends 24 hours after that, not after the new campaign.
+        session.set(DashXCampaign(source = "ads"), now + 2 * minute)
+        assertNull(session.touch(CampaignSession.MAX_LENGTH_MS + minute))
+    }
+
+    @Test
+    fun endBeforeAttach_endsTheStoredSession() {
+        val prefs = InMemorySharedPreferences()
+        CampaignSession(prefs).set(spring, now = 0)
+
+        val session = CampaignSession()
+        session.end()
+        session.attach(prefs)
+
         assertNull(CampaignSession(prefs).touch(minute))
     }
 }
