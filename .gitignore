@@ -89,3 +89,6 @@ Temporary Items
 .idea/gradle.xml
 .idea/jarRepositories.xml
 .idea/navEditor.xml
+
+# Agents
+.agents/plans
