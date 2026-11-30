@@ -165,7 +165,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
                 putString(KEY_CONTENT, campaign?.content)
                 landingSetAt?.let { putLong(KEY_LANDING_SET_AT, it) } ?: remove(KEY_LANDING_SET_AT)
             }.apply()
-        }.onFailure { DashXLog.e("CampaignSession", "Failed to save the campaign session: ${it.message}") }
+        }.onFailure { error -> runCatching { DashXLog.e("CampaignSession", "Failed to save the campaign session: ${error.message}") } }
     }
 
     companion object {
