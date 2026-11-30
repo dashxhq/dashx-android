@@ -38,7 +38,7 @@ class PendingNotificationTrackerTest {
         configured = false
         PendingNotificationTracker.isConfiguredProvider = { configured }
         PendingNotificationTracker.messageReplay = { id, _, _ -> replayedMessages.add(id) }
-        PendingNotificationTracker.eventReplay = { event, _ -> replayedEvents.add(event) }
+        PendingNotificationTracker.eventReplay = { event, _, _ -> replayedEvents.add(event) }
     }
 
     @After

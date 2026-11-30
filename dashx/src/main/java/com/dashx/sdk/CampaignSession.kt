@@ -3,6 +3,7 @@ package com.dashx.android
 import android.content.SharedPreferences
 import com.dashx.android.utils.DEFAULT_INSTANCE
 import com.dashx.android.utils.SHARED_PREFERENCES_PREFIX
+import com.dashx.android.utils.getBooleanOrDefault
 import com.dashx.android.utils.getLongOrDefault
 import com.dashx.android.utils.getStringOrNull
 import kotlinx.serialization.Serializable
@@ -24,6 +25,9 @@ internal data class DashXCampaign(
         name.isEmpty() && source.isEmpty() && medium.isEmpty() && term.isEmpty() && content.isEmpty()
 }
 
+/** An event's campaign, taken when the event happened; [campaign] null means it had none. */
+internal class CampaignSnapshot(val campaign: DashXCampaign?)
+
 /**
  * Keeps a campaign for the rest of the session it was set in, with the web SDK's rules: a session
  * ends after 30 minutes without an event or 24 hours after it started, and a new campaign replaces
@@ -36,8 +40,14 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
     private var lastActivityAt: Long? = null
     private var campaign: DashXCampaign? = null
 
-    /** [clear] or [end] called before [attach], applied to the stored session once attached. */
-    private var pendingClear = false
+    /**
+     * [campaign] was set since the last event. The web SDK reads a landing page's utm_* at each
+     * event, so a campaign set between events belongs to the session the next event is in.
+     */
+    private var landing = false
+
+    /** Changes made before [attach], applied over the stored session once attached. */
+    private var campaignChangedBeforeAttach = false
     private var pendingEnd = false
 
     init {
@@ -52,49 +62,63 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         if (lastActivityAt != null) {
             save()
         } else {
-            // No activity before configure(): the stored session stands, less any early clear or end.
+            // No event before configure(): the stored session stands, with any early campaign change or end.
+            val earlyCampaign = campaign
+            val earlyLanding = landing
             load()
             if (pendingEnd) {
                 startedAt = null
                 lastActivityAt = null
-            }
-            if (pendingEnd || pendingClear) {
                 campaign = null
-                save()
+                landing = false
             }
+            if (campaignChangedBeforeAttach) {
+                campaign = earlyCampaign
+                landing = earlyLanding
+            }
+            if (pendingEnd || campaignChangedBeforeAttach) save()
         }
-        pendingClear = false
+        campaignChangedBeforeAttach = false
         pendingEnd = false
     }
 
-    /** Records activity now and returns the campaign of the session that is active afterwards. */
+    /**
+     * Records an event at [now] and returns its campaign, as the web SDK's touchSession() and
+     * sessionCampaign() do: the session continues or a new one starts, then [landing], the campaign
+     * in the event's link, replaces the session's campaign.
+     */
     @Synchronized
-    fun touch(now: Long): DashXCampaign? {
+    fun touch(now: Long, landing: DashXCampaign? = null): DashXCampaign? {
         val started = startedAt
         val last = lastActivityAt
         val isActive = started != null && last != null &&
             now - last < IDLE_TIMEOUT_MS && now - started < MAX_LENGTH_MS
         if (!isActive) {
             startedAt = now
-            campaign = null
+            if (!this.landing) campaign = null
         }
         // An event timestamped before the latest activity, such as a delayed launch event, keeps it.
         lastActivityAt = if (isActive && last != null) maxOf(last, now) else now
+        if (landing != null) campaign = landing
+        this.landing = false
         save()
         return campaign
     }
 
+    /** Sets the campaign for the next event's session; it is not an event, so no session times change. */
     @Synchronized
-    fun set(campaign: DashXCampaign, now: Long) {
-        touch(now)
+    fun set(campaign: DashXCampaign) {
         this.campaign = campaign
+        landing = true
+        if (preferences == null) campaignChangedBeforeAttach = true
         save()
     }
 
     @Synchronized
     fun clear() {
         campaign = null
-        if (preferences == null) pendingClear = true
+        landing = false
+        if (preferences == null) campaignChangedBeforeAttach = true
         save()
     }
 
@@ -104,6 +128,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         startedAt = null
         lastActivityAt = null
         campaign = null
+        landing = false
         if (preferences == null) pendingEnd = true
         save()
     }
@@ -120,6 +145,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             term = prefs.getStringOrNull(KEY_TERM) ?: "",
             content = prefs.getStringOrNull(KEY_CONTENT) ?: ""
         ).takeUnless { it.isEmpty() }
+        landing = campaign != null && prefs.getBooleanOrDefault(KEY_LANDING, false)
     }
 
     private fun save() {
@@ -133,6 +159,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             putString(KEY_MEDIUM, campaign?.medium)
             putString(KEY_TERM, campaign?.term)
             putString(KEY_CONTENT, campaign?.content)
+            putBoolean(KEY_LANDING, landing)
         }.apply()
     }
 
@@ -149,6 +176,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         private const val KEY_MEDIUM = "$PREFIX.campaign_medium"
         private const val KEY_TERM = "$PREFIX.campaign_term"
         private const val KEY_CONTENT = "$PREFIX.campaign_content"
+        private const val KEY_LANDING = "$PREFIX.campaign_landing"
 
         /** The campaign in [url]'s utm_* query parameters, or null when it has none. */
         fun campaignFromUrl(url: String): DashXCampaign? {
