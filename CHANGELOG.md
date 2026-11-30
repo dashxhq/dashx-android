@@ -2,6 +2,12 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Campaign attribution.** `setCampaign(source, medium, name, term, content)`, `setCampaignFromUrl(url)` and `clearCampaign()` attribute the session's events to a campaign, sent as the event context's `campaign` as the web SDK does with a landing page's utm_* parameters. The campaign lasts until the session ends (30 minutes without an event, 24 hours after it started, or `reset()`), a new one replaces it, and it is kept across restarts inside the session. `processDeepLink` sets it from a link's utm_* parameters, and a queued event keeps the campaign it was tracked with.
+
 ## [1.6.2] — 2026-11-19
 
 ### Breaking

@@ -54,7 +54,10 @@ class EventQueue private constructor() {
         /** When track() was called, sent as the event's timestamp on replay. Named for the stored key. */
         val enqueuedAt: Long = System.currentTimeMillis(),
         var retryCount: Int = 0
-    )
+    ) {
+        /** The campaign the event was tracked with, sent again on replay. Outside the constructor to keep its signature. */
+        var campaign: DashXCampaign? = null
+    }
 
     /**
      * Guards [pendingEvents], [scope], [retryJob], each event's retryCount and every disk write. Insertion,
@@ -72,6 +75,9 @@ class EventQueue private constructor() {
      * Signature: (event, dataJson, accountUid, accountAnonymousUid, enqueuedAt) -> success
      */
     var trackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
+
+    /** Used in place of [trackFunction] when set, so a replayed event keeps its campaign. Set by [DashX.configure]. */
+    internal var campaignTrackFunction: (suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean)? = null
 
     /** Must be called once from [DashX.configure] to enable persistence. */
     fun configure(context: Context) {
@@ -94,6 +100,18 @@ class EventQueue private constructor() {
         accountAnonymousUid: String? = null,
         occurredAt: Long = System.currentTimeMillis()
     ) {
+        enqueue(event, dataJson, accountUid, accountAnonymousUid, occurredAt, null)
+    }
+
+    /** As [enqueue], with the campaign the event was tracked with. */
+    internal fun enqueue(
+        event: String,
+        dataJson: String?,
+        accountUid: String?,
+        accountAnonymousUid: String?,
+        occurredAt: Long,
+        campaign: DashXCampaign?
+    ) {
         synchronized(lock) {
             if (pendingEvents.size >= MAX_QUEUE_SIZE) {
                 pendingEvents.removeAt(0) // drop oldest (FIFO eviction)
@@ -105,7 +123,7 @@ class EventQueue private constructor() {
                     accountUid = accountUid,
                     accountAnonymousUid = accountAnonymousUid,
                     enqueuedAt = occurredAt
-                )
+                ).also { it.campaign = campaign }
             )
             saveToDisk()
             ensureFlushing()
@@ -163,14 +181,19 @@ class EventQueue private constructor() {
                 continue
             }
 
+            val withCampaign = campaignTrackFunction
             val fn = trackFunction
-            if (fn == null) {
+            if (withCampaign == null && fn == null) {
                 DashXLog.e("EventQueue", "trackFunction not set, cannot flush")
                 return
             }
 
             val success = try {
-                fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
+                if (withCampaign != null) {
+                    withCampaign(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt, head.campaign)
+                } else {
+                    fn!!(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
+                }
             } catch (_: Throwable) {
                 false
             }
