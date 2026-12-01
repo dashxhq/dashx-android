@@ -57,11 +57,27 @@ class EventQueue private constructor() {
     )
 
     /**
+     * What the queue stores: [QueuedEvent]'s fields under the same keys, so queues saved by earlier
+     * versions still load, plus the campaign the event was tracked with. Internal so [QueuedEvent]
+     * keeps its public shape.
+     */
+    @Serializable
+    internal data class QueueRecord(
+        val event: String,
+        val dataJson: String? = null,
+        val accountUid: String? = null,
+        val accountAnonymousUid: String? = null,
+        val enqueuedAt: Long = System.currentTimeMillis(),
+        var retryCount: Int = 0,
+        val campaign: DashXCampaign? = null
+    )
+
+    /**
      * Guards [pendingEvents], [scope], [retryJob], each event's retryCount and every disk write. Insertion,
      * eviction, the worker's removal and reload never interleave, and the last write is the latest state.
      */
     private val lock = Any()
-    private val pendingEvents = ArrayList<QueuedEvent>()
+    private val pendingEvents = ArrayList<QueueRecord>()
     private var scope = newScope()
     private var retryJob: Job? = null
     private var prefs: SharedPreferences? = null
@@ -71,7 +87,32 @@ class EventQueue private constructor() {
      * The function used to replay events. Set by [DashX.configure].
      * Signature: (event, dataJson, accountUid, accountAnonymousUid, enqueuedAt) -> success
      */
+    @Volatile
     var trackFunction: (suspend (String, String?, String?, String?, Long) -> Boolean)? = null
+
+    /**
+     * The campaign-aware callback behind each [trackFunction] [setTrackFunctions] installed, keyed
+     * by that function, so one read of [trackFunction] tells which replay to use.
+     */
+    private val campaignReplays = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<Any, suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean>()
+    )
+
+    /**
+     * Installs the SDK's replay, which sends each event with its campaign. [trackFunction] stays
+     * public and in charge: a caller that later replaces or clears it gets the five-parameter
+     * replay it had before campaigns.
+     */
+    internal fun setTrackFunctions(
+        withCampaign: suspend (String, String?, String?, String?, Long, DashXCampaign?) -> Boolean
+    ) {
+        val plain: suspend (String, String?, String?, String?, Long) -> Boolean =
+            { event, dataJson, accountUid, accountAnonymousUid, enqueuedAt ->
+                withCampaign(event, dataJson, accountUid, accountAnonymousUid, enqueuedAt, null)
+            }
+        campaignReplays[plain] = withCampaign
+        trackFunction = plain
+    }
 
     /** Must be called once from [DashX.configure] to enable persistence. */
     fun configure(context: Context) {
@@ -94,17 +135,30 @@ class EventQueue private constructor() {
         accountAnonymousUid: String? = null,
         occurredAt: Long = System.currentTimeMillis()
     ) {
+        enqueueWithCampaign(event, dataJson, accountUid, accountAnonymousUid, occurredAt, null)
+    }
+
+    /** As [enqueue], with the campaign the event was tracked with. */
+    internal fun enqueueWithCampaign(
+        event: String,
+        dataJson: String?,
+        accountUid: String?,
+        accountAnonymousUid: String?,
+        occurredAt: Long,
+        campaign: DashXCampaign?
+    ) {
         synchronized(lock) {
             if (pendingEvents.size >= MAX_QUEUE_SIZE) {
                 pendingEvents.removeAt(0) // drop oldest (FIFO eviction)
             }
             pendingEvents.add(
-                QueuedEvent(
+                QueueRecord(
                     event = event,
                     dataJson = dataJson,
                     accountUid = accountUid,
                     accountAnonymousUid = accountAnonymousUid,
-                    enqueuedAt = occurredAt
+                    enqueuedAt = occurredAt,
+                    campaign = campaign
                 )
             )
             saveToDisk()
@@ -168,9 +222,14 @@ class EventQueue private constructor() {
                 DashXLog.e("EventQueue", "trackFunction not set, cannot flush")
                 return
             }
+            val withCampaign = campaignReplays[fn]
 
             val success = try {
-                fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
+                if (withCampaign != null) {
+                    withCampaign(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt, head.campaign)
+                } else {
+                    fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
+                }
             } catch (_: Throwable) {
                 false
             }
@@ -200,7 +259,7 @@ class EventQueue private constructor() {
     private fun loadFromDisk() {
         val raw = prefs?.getString(PREFS_KEY_EVENTS, null) ?: return
         try {
-            val events = json.decodeFromString<List<QueuedEvent>>(raw)
+            val events = json.decodeFromString<List<QueueRecord>>(raw)
             pendingEvents.clear()
             pendingEvents.addAll(events)
         } catch (e: Throwable) {
