@@ -83,6 +83,11 @@ class EventQueue private constructor() {
     private var prefs: SharedPreferences? = null
     /** Set by [deferFlushUntilConfigured]; guarded by [lock]. */
     private var flushDeferred = false
+    /**
+     * Set when the attached file could not be read and nothing has been written to it since, so
+     * it may still hold saved events: the next [configure] reads it again. Guarded by [lock].
+     */
+    private var savedEventsUnread = false
     private val json = Json { ignoreUnknownKeys = true }
 
     /**
@@ -142,19 +147,21 @@ class EventQueue private constructor() {
             // [DashX.shutdown] stops the queue and documents configure() as the way back.
             if (!scope.isActive) scope = newScope()
             flushDeferred = false
-            // Attached to this file already: every change was saved to it, so there is nothing to load.
-            if (prefs === preferences) return
+            // Attached to this file and read it: every change since was saved to it, so there is nothing to load.
+            if (prefs === preferences && !savedEventsUnread) return
 
             // configure() attaches the file from a background thread, so an event can be queued
             // before it: such events follow the saved ones rather than being replaced by them.
-            val queuedBeforeAttach = if (prefs == null) pendingEvents.toList() else emptyList()
+            val queuedBeforeAttach =
+                if (prefs == null || savedEventsUnread) pendingEvents.toList() else emptyList()
             prefs = preferences
-            // Replaced only by what was read: a file that cannot be read loses nothing held in memory.
-            readFromDisk()?.let { saved ->
-                pendingEvents.clear()
-                pendingEvents.addAll(saved)
-                pendingEvents.addAll(queuedBeforeAttach)
-            }
+            // A file that cannot be read loses nothing held in memory, and is not written over here.
+            val saved = readFromDisk()
+            savedEventsUnread = saved == null
+            if (saved == null) return
+            pendingEvents.clear()
+            pendingEvents.addAll(saved)
+            pendingEvents.addAll(queuedBeforeAttach)
             if (queuedBeforeAttach.isNotEmpty()) {
                 while (pendingEvents.size > MAX_QUEUE_SIZE) pendingEvents.removeAt(0)
                 saveToDisk()
@@ -308,6 +315,8 @@ class EventQueue private constructor() {
         try {
             val raw = json.encodeToString(pendingEvents.toList())
             p.edit().putString(PREFS_KEY_EVENTS, raw).apply()
+            // What could not be read is written over, as an event queued after configure() always did.
+            savedEventsUnread = false
         } catch (e: Throwable) {
             DashXLog.e("EventQueue", "Failed to save event queue: ${e.message}")
         }

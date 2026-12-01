@@ -14,6 +14,7 @@ import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -294,6 +295,43 @@ class EventQueueTest {
         }
         queue.flush()
         assertEquals("before_configure", withTimeout(5000) { replayed.await() })
+    }
+
+    @Test
+    fun aQueueFileThatCannotBeRead_isNotWrittenOverByConfigure_andIsReadByTheNextOne() = runBlocking {
+        val file = InMemorySharedPreferences()
+        val earlier = EventQueue.shared()
+        earlier.configure(file)
+        earlier.stop()
+        earlier.enqueue("saved")
+        EventQueue.resetForTesting()
+        val savedQueue = file.getString("queued_events", null)
+
+        val readable = AtomicBoolean(false)
+        val sometimesUnreadable = object : android.content.SharedPreferences by file {
+            override fun getString(key: String?, defValue: String?): String? =
+                if (readable.get()) file.getString(key, defValue) else throw ClassCastException("not a string")
+        }
+        val queue = EventQueue.shared()
+        queue.deferFlushUntilConfigured()
+        queue.enqueue("before_configure")
+        queue.configure(sometimesUnreadable)
+
+        assertEquals("the saved events are not written over", savedQueue, file.getString("queued_events", null))
+
+        readable.set(true)
+        queue.configure(sometimesUnreadable)
+
+        val replayed = CopyOnWriteArrayList<String>()
+        val both = CompletableDeferred<Unit>()
+        queue.trackFunction = { event, _, _, _, _ ->
+            replayed.add(event)
+            if (replayed.size == 2) both.complete(Unit)
+            true
+        }
+        queue.flush()
+        withTimeout(5000) { both.await() }
+        assertEquals(listOf("saved", "before_configure"), replayed.toList())
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.dashx.android
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import android.content.pm.PackageInfo
 import com.apollographql.apollo.api.ApolloResponse
 import com.apollographql.apollo.api.http.HttpMethod
 import com.apollographql.apollo.api.http.HttpRequest
@@ -29,6 +30,7 @@ import com.dashx.android.utils.SHARED_PREFERENCES_KEY_IDENTITY_TOKEN
 import com.dashx.android.utils.SystemContextConstants.ADVERTISING_ID
 import com.dashx.android.utils.SystemContextConstants.ADVERTISING_INFO_FETCHED
 import com.dashx.android.utils.SystemContextConstants.AD_TRACKING_ENABLED
+import com.dashx.android.utils.dashXSharedPreferencesOpenedPrimaryStore
 import com.dashx.android.utils.hydrateAdvertisingInfoCache
 import com.dashx.android.utils.resetDashXSharedPreferencesForTesting
 import com.dashx.android.utils.sharedPreferencesOpener
@@ -68,6 +70,7 @@ private const val PERMISSION_PREFS = "com.dashx.android.permissions"
 private const val PERMISSIONS_MIGRATED = "_migrated_from_encrypted_prefs"
 private const val CAMPAIGN_PREFS = "com.dashx.android.campaign_session"
 private const val EVENT_QUEUE_PREFS = "com.dashx.android.event_queue"
+private const val LOGOUT_MARKER_PREFS = "com.dashx.android.pending_logout"
 
 /** A context whose preference files are in memory; the JVM's stubbed Android returns nothing else. */
 private class InMemoryContext : ContextWrapper(null) {
@@ -156,6 +159,7 @@ class ConfigureAsyncStorageTest {
         DashX.setIdentity("isolation", "isolation-token")
         DashX.setIdentity(null, null)
         drainStorageLane()
+        LogoutMarker.resetForTesting()
         DashX.account.updateAndGet { it.copy(anonymousUid = null) }
         // Otherwise a session another test touched would be saved over the one a test stores.
         DashX.campaignSession.end()
@@ -211,9 +215,12 @@ class ConfigureAsyncStorageTest {
         DashX.pushSubscriptionCalls = DashX.Companion.PushSubscriptionCalls(
             isFirebaseAvailable = { true },
             deleteFirebaseToken = deleteFirebaseToken,
-            requestFirebaseToken = onFirebaseTokenRequested ?: { onToken ->
-                val token = firebaseToken()
-                if (token != null) onToken(token)
+            requestFirebaseToken = { onResult ->
+                if (onFirebaseTokenRequested != null) {
+                    onFirebaseTokenRequested { onResult(it) }
+                } else {
+                    onResult(firebaseToken())
+                }
             },
             subscribe = { mutation ->
                 subscribes.add(mutation)
@@ -655,6 +662,23 @@ class ConfigureAsyncStorageTest {
         assertNull(uid)
         assertFalse(anonymousUid.isNullOrEmpty())
         assertNotEquals(DashX.account.get().anonymousUid, anonymousUid)
+    }
+
+    @Test
+    fun aLaunchTrackedDuringTheLoad_belongsToTheStoredAccount_notTheOneSignedInSince() {
+        store("A", "anon-A", "tokenA")
+        val trackedFor = CopyOnWriteArrayList<Pair<String?, String?>>()
+        configure()
+
+        DashX.trackAppStarted(
+            fromBackground = false,
+            packageInfoProvider = { PackageInfo().apply { versionName = "1.0.0" } }
+        ) { _, _, _, identity -> trackedFor.add(identity) }
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        awaitUntil("the launch event") { trackedFor.isNotEmpty() }
+        assertEquals(listOf<Pair<String?, String?>>("A" to "anon-A"), trackedFor.toList())
     }
 
     @Test
@@ -1122,6 +1146,31 @@ class ConfigureAsyncStorageTest {
     }
 
     @Test
+    fun aTokenAcceptedDuringAnUnsubscribe_isUnsubscribedForTheAccountItWasSubscribedFor() {
+        store("A", "anon-A", "tokenA")
+        val sent = CountDownLatch(1)
+        val answered = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(beforeSubscribeIsAnswered = {
+            sent.countDown()
+            answered.await()
+        })
+        configure()
+        releaseStorage()
+
+        DashX.subscribe("first")
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        DashX.setIdentity("B", "tokB")
+        DashX.unsubscribe()
+        answered.complete(Unit)
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals(
+            listOf(Triple("first", "A", "anon-A")),
+            unsubscribes.map { Triple(it.input.value, it.input.accountUid.getOrNull(), it.input.accountAnonymousUid.getOrNull()) }
+        )
+    }
+
+    @Test
     fun aRotatedTokenAcceptedDuringAnUnsubscribe_isUnsubscribedAlongWithTheRecordedOne() {
         storeDeviceToken("old")
         val sent = CountDownLatch(1)
@@ -1332,6 +1381,35 @@ class ConfigureAsyncStorageTest {
     }
 
     @Test
+    fun aSynchronousFirebaseTokenError_isHandledOnBothImmediateAndDeferredSubscribe() {
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, t -> uncaught.add(t) }
+        try {
+            val attempts = AtomicInteger(0)
+            acceptPushSubscriptions(onFirebaseTokenRequested = {
+                attempts.incrementAndGet()
+                throw IllegalStateException("Default FirebaseApp is not initialized")
+            })
+            configure()
+
+            // Deferred path: storage is still loading, so requestFirebaseToken runs inside an SDK coroutine.
+            DashX.subscribe()
+            releaseStorage()
+            awaitUntil("the deferred Firebase request") { attempts.get() == 1 }
+            settleSubscribes()
+
+            // Immediate path: storage is ready, so requestFirebaseToken runs on the caller's thread.
+            DashX.subscribe()
+            assertEquals(2, attempts.get())
+            assertTrue("no uncaught coroutine exception: $uncaught", uncaught.isEmpty())
+            assertTrue(subscribes.isEmpty())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        }
+    }
+
+    @Test
     fun anUnsubscribeCutShortByShutdown_reportsNothing() {
         acceptPushSubscriptions()
         val reported = AtomicReference<Any?>(null)
@@ -1473,6 +1551,387 @@ class ConfigureAsyncStorageTest {
         }
     }
 
+    // ---- a logout the process may not outlive ----
+
+    private fun logoutMarker() = context.file(LOGOUT_MARKER_PREFS).values
+
+    @Test
+    fun aLogoutDuringTheLoad_isMarkedAtOnce_andTheMarkIsClearedOnceTheLogoutIsSaved() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.reset()
+
+        assertEquals(true, logoutMarker()["encrypted_stale"])
+        assertEquals(true, logoutMarker()["plaintext_stale"])
+        assertEquals(DashX.account.get().anonymousUid, logoutMarker()["anonymous_uid"])
+        assertEquals("reset() unsubscribes", true, logoutMarker()["push_cleanup"])
+        assertEquals("not saved while the Keystore stalls", "A", storedUid())
+        releaseStorage()
+        assertNull(storedUid())
+        assertNull(storedToken())
+        assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
+    }
+
+    private fun markEarlierLogout(pushCleanup: Boolean = false) {
+        logoutMarker()["encrypted_stale"] = true
+        logoutMarker()["plaintext_stale"] = true
+        logoutMarker()["anonymous_uid"] = "anon-after-reset"
+        if (pushCleanup) logoutMarker()["push_cleanup"] = true
+    }
+
+    /** Opens [file] as the plaintext stand-in the SDK falls back to when the Keystore fails. */
+    private fun openFallback(file: InMemorySharedPreferences) = resetDashXSharedPreferencesForTesting {
+        storageGate.await()
+        dashXSharedPreferencesOpenedPrimaryStore = false
+        file
+    }
+
+    /** Ends this process and starts the next, whose Keystore opens [encrypted]. */
+    private fun relaunchWithTheEncryptedFile(encrypted: InMemorySharedPreferences) {
+        DashX.shutdown()
+        LogoutMarker.resetForTesting()
+        resetDashXSharedPreferencesForTesting { encrypted }
+        configure()
+        releaseStorage()
+    }
+
+    @Test
+    fun aLogoutAnEarlierProcessMarked_standsWhenItNeverReachedTheEncryptedFile() {
+        store("A", "anon-A", "tokenA")
+        markEarlierLogout()
+        configure()
+        releaseStorage()
+
+        val account = DashX.account.get()
+        assertNull(account.uid)
+        assertNull(account.identityToken)
+        assertEquals("anon-after-reset", account.anonymousUid)
+        assertNull(storedUid())
+        assertNull(storedToken())
+        assertEquals("anon-after-reset", storedAnonymousUid())
+        assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
+    }
+
+    @Test
+    fun anEarlierLogout_standsInTheFallbackFile_whenItStillHoldsTheAccount() {
+        val fallback = InMemorySharedPreferences()
+        fallback.values[SHARED_PREFERENCES_KEY_ACCOUNT_UID] = "A"
+        fallback.values[SHARED_PREFERENCES_KEY_IDENTITY_TOKEN] = "tokenA"
+        markEarlierLogout()
+        openFallback(fallback)
+        configure()
+        releaseStorage()
+
+        assertNull(DashX.account.get().uid)
+        assertNull(DashX.account.get().identityToken)
+        assertNull(fallback.values[SHARED_PREFERENCES_KEY_ACCOUNT_UID])
+        assertNull(fallback.values[SHARED_PREFERENCES_KEY_IDENTITY_TOKEN])
+        assertEquals("left for the encrypted file", true, logoutMarker()["encrypted_stale"])
+        assertEquals(false, logoutMarker()["plaintext_stale"])
+    }
+
+    @Test
+    fun anEarlierLogout_settledInTheFallbackFile_standsOnceTheEncryptedOneOpens() {
+        store("A", "anon-A", "tokenA")
+        markEarlierLogout()
+        openFallback(InMemorySharedPreferences())
+        configure()
+        releaseStorage()
+        assertEquals("left for the encrypted file", true, logoutMarker()["encrypted_stale"])
+
+        relaunchWithTheEncryptedFile(identityPrefs)
+
+        assertNull(DashX.account.get().uid)
+        assertNull(storedUid())
+        assertNull(storedToken())
+        assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
+    }
+
+    @Test
+    fun aLogoutSavedOnlyInTheFallbackFile_staysMarkedForTheEncryptedOne() {
+        store("A", "anon-A", "tokenA")
+        openFallback(identityPrefs)
+        configure()
+        releaseStorage()
+
+        DashX.setIdentity(null, null)
+        drainStorageLane()
+
+        assertNull(storedUid())
+        assertEquals(true, logoutMarker()["encrypted_stale"])
+        assertEquals(false, logoutMarker()["plaintext_stale"])
+    }
+
+    @Test
+    fun aSignInSavedInTheFallbackFile_afterAnEarlierLogout_survivesTheEncryptedFileOpeningAgain() {
+        store("A", "anon-A", "tokenA")
+        markEarlierLogout()
+        val fallback = InMemorySharedPreferences()
+        openFallback(fallback)
+        configure()
+        releaseStorage()
+
+        DashX.setIdentity("B", "tokB")
+        drainStorageLane()
+        assertTrue("settled: ${logoutMarker()}", logoutMarker().isEmpty())
+
+        // As the Keystore's return copies the plaintext file into the encrypted one.
+        identityPrefs.values.putAll(fallback.values.filterValues { it != null })
+        relaunchWithTheEncryptedFile(identityPrefs)
+
+        assertEquals("B", DashX.account.get().uid)
+        assertEquals("tokB", DashX.account.get().identityToken)
+    }
+
+    @Test
+    fun aResetAnEarlierProcessDidNotFinish_clearsTheSubscription_andUnsubscribesItForItsAccount() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(pushCleanup = true)
+        val deleted = AtomicBoolean(false)
+        acceptPushSubscriptions(deleteFirebaseToken = { deleted.set(true); null })
+        configure()
+        releaseStorage()
+
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION])
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION])
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertTrue("the Firebase token is deleted", deleted.get())
+        assertEquals(
+            listOf(Triple("old", "A", "anon-A")),
+            unsubscribes.map { Triple(it.input.value, it.input.accountUid.getOrNull(), it.input.accountAnonymousUid.getOrNull()) }
+        )
+    }
+
+    @Test
+    fun aSubscribeDuringTheLoad_waitsForTheResetAnEarlierProcessDidNotFinish_andSendsTheNewToken() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(pushCleanup = true)
+        val deleted = AtomicBoolean(false)
+        val unsubscribedFirst = AtomicReference<Boolean?>(null)
+        acceptPushSubscriptions(
+            deleteFirebaseToken = { deleted.set(true); null },
+            firebaseToken = { if (deleted.get()) "new" else "old" },
+            beforeSubscribeIsAnswered = { unsubscribedFirst.compareAndSet(null, unsubscribes.isNotEmpty()) }
+        )
+        configure()
+
+        DashX.subscribe()
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals(listOf("new"), subscribes.map { it.input.value }.distinct())
+        assertEquals("the old token is unsubscribed first", true, unsubscribedFirst.get())
+    }
+
+    @Test
+    fun aTokenPassedDuringTheLoad_thatAnEarlierResetLeftSubscribed_isNotSubscribedOnceDeleted() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(pushCleanup = true)
+        acceptPushSubscriptions(deleteFirebaseToken = { null })
+        configure()
+
+        DashX.subscribe("old")
+        releaseStorage()
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        settleSubscribes()
+        assertTrue("subscribed: ${subscribes.map { it.input.value }}", subscribes.isEmpty())
+    }
+
+    @Test
+    fun aTokenPassedDuringTheLoad_thatAnEarlierResetLeftSubscribed_isSubscribed_whenFirebaseKeptIt() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(pushCleanup = true)
+        acceptPushSubscriptions(deleteFirebaseToken = { "unavailable" })
+        configure()
+
+        DashX.subscribe("old")
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals(listOf("old"), subscribes.map { it.input.value }.distinct())
+    }
+
+    @Test
+    fun aRotatedTokenPassedDuringRecovery_isNotSubscribedOnceDeletionReplacesIt() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("T1")
+        markEarlierLogout(pushCleanup = true)
+        val deleting = CountDownLatch(1)
+        val allowDelete = CompletableDeferred<Unit>()
+        val liveToken = AtomicReference("T2")
+        acceptPushSubscriptions(
+            deleteFirebaseToken = {
+                deleting.countDown()
+                allowDelete.await()
+                liveToken.set("T3")
+                null
+            },
+            firebaseToken = { liveToken.get() }
+        )
+        configure()
+
+        // Explicit subscribe(T2) during load AND onNewToken(T2) while deleteToken() is in flight.
+        DashX.setIdentity("B", "tokB")
+        DashX.subscribe("T2")
+        releaseStorage()
+        assertTrue(deleting.await(5, TimeUnit.SECONDS))
+        DashXPush.onNewToken("T2")
+
+        allowDelete.complete(Unit)
+        awaitUntil("the T1 unsubscribe") { unsubscribes.any { it.input.value == "T1" } }
+        settleSubscribes()
+
+        assertTrue("dead rotated T2 must not be subscribed: ${subscribes.map { it.input.value }}", subscribes.isEmpty())
+        assertNull("dead rotated T2 must not be cached", identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+    }
+
+    @Test
+    fun aRotatedTokenPassedAfterRecoveryCompletes_isNotSubscribed() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("T1")
+        markEarlierLogout(pushCleanup = true)
+        val liveToken = AtomicReference("T2")
+        acceptPushSubscriptions(
+            deleteFirebaseToken = {
+                liveToken.set("T3")
+                null
+            },
+            firebaseToken = { liveToken.get() }
+        )
+        configure()
+        releaseStorage()
+        runBlocking { withTimeout(5000) { DashX.awaitPendingTokenDeletionsForTesting() } }
+        assertEquals(listOf("T1"), unsubscribes.map { it.input.value })
+
+        // After recovery finishes, a host passing its previously cached T2 must still be rejected.
+        DashX.setIdentity("B", "tokB")
+        DashX.subscribe("T2")
+        settleSubscribes()
+
+        assertTrue("dead rotated T2 must not be subscribed: ${subscribes.map { it.input.value }}", subscribes.isEmpty())
+        assertNull("dead rotated T2 must not be cached", identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+    }
+
+    @Test
+    fun aLivePostDeletionTokenPassedDuringRecovery_isSubscribedOnceConfirmedByFirebase() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("T1")
+        markEarlierLogout(pushCleanup = true)
+        val liveToken = AtomicReference("T2")
+        acceptPushSubscriptions(
+            deleteFirebaseToken = {
+                liveToken.set("T3")
+                null
+            },
+            firebaseToken = { liveToken.get() }
+        )
+        configure()
+
+        DashX.subscribe("T3")
+        releaseStorage()
+
+        awaitUntil("the T3 subscribe") { subscribes.any { it.input.value == "T3" } }
+        assertEquals(listOf("T1"), unsubscribes.map { it.input.value })
+        assertEquals("T3", subscribes.first().input.value)
+    }
+
+    @Test
+    fun aRotatedTokenPassedDuringRecovery_isSubscribedWhenFirebaseKeptIt() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("T1")
+        markEarlierLogout(pushCleanup = true)
+        acceptPushSubscriptions(
+            deleteFirebaseToken = { "unavailable" },
+            firebaseToken = { "T2" }
+        )
+        configure()
+
+        DashX.subscribe("T2")
+        releaseStorage()
+
+        awaitUntil("the T2 subscribe") { subscribes.any { it.input.value == "T2" } }
+        assertEquals("T2", subscribes.first().input.value)
+    }
+
+    @Test
+    fun aLogoutMarkedAgain_staysMarked_whileOnlyTheSavesBeforeItHaveLanded() {
+        store("A", "anon-A", "tokenA")
+        configure()
+        releaseStorage()
+        val earlierSaves = holdStorageLane()
+        DashX.reset()
+        DashX.setIdentity("B", "tokB")
+        val laterSaveReached = CountDownLatch(1)
+        val laterSave = CountDownLatch(1)
+        DashX.storageScope.launch {
+            laterSaveReached.countDown()
+            laterSave.await()
+        }
+        DashX.setIdentity(null, null)
+
+        // Released however the checks end: a lane left held would stall every test after this one.
+        try {
+            earlierSaves.countDown()
+            assertTrue(laterSaveReached.await(5, TimeUnit.SECONDS))
+            assertEquals("B", storedUid())
+            assertEquals("the second logout is not on disk yet", true, logoutMarker()["encrypted_stale"])
+        } finally {
+            earlierSaves.countDown()
+            laterSave.countDown()
+        }
+        drainStorageLane()
+        assertNull(storedUid())
+        assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
+    }
+
+    // ---- the event queue's file ----
+
+    @Test
+    fun anEventQueuedDirectly_whileTheKeystoreStalls_isSaved() {
+        configure()
+
+        EventQueue.shared().enqueue("direct")
+
+        val queueFile = context.file(EVENT_QUEUE_PREFS).values
+        awaitUntil("the saved event") {
+            (synchronized(queueFile) { queueFile["queued_events"] } as String?)?.contains("\"direct\"") == true
+        }
+        assertFalse("the Keystore is still stalled", DashX.isStorageReady())
+    }
+
+    @Test
+    fun startupFlush_waitsForTheEventQueueFileToAttach_beforeFlushing() {
+        val queuePrefs = context.file(EVENT_QUEUE_PREFS)
+        val earlier = EventQueue.shared()
+        earlier.configure(queuePrefs)
+        earlier.stop()
+        earlier.enqueue("saved_before_launch")
+        EventQueue.resetForTesting()
+
+        val queueGate = CountDownLatch(1)
+        context.fileGates[EVENT_QUEUE_PREFS] = queueGate
+        val replayed = CopyOnWriteArrayList<String>()
+        configure()
+        EventQueue.shared().trackFunction = { event, _, _, _, _ ->
+            replayed.add(event)
+            true
+        }
+
+        // Storage resolves before the event-queue file finishes attaching: startup flush must wait.
+        releaseStorage()
+        assertTrue("not flushed before the queue file attaches", replayed.isEmpty())
+
+        queueGate.countDown()
+        awaitUntil("the saved event to flush") { "saved_before_launch" in replayed }
+    }
+
     // ---- notification events recorded before configure() ----
 
     @Test
@@ -1524,26 +1983,44 @@ class ConfigureAsyncStorageTest {
 
     @Test
     fun aSecondConfigure_justBeforeTheLoadCompletes_stillReplaysForTheStoredAccount() {
-        store("A", "anon-A", "tokenA")
+        store("A", null, "tokenA")
         val replayedFor = CopyOnWriteArrayList<Pair<String?, String?>?>()
         PendingNotificationTracker.eventReplay = { _, _, _, identity -> replayedFor.add(identity) }
         PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
-        // Holds the load after it has published the account and before it completes.
-        val queueFile = CountDownLatch(1)
-        context.fileGates[EVENT_QUEUE_PREFS] = queueFile
-        configure()
-        storageGate.countDown()
-        awaitUntil("the published account") { DashX.account.get().storageResolved }
-        assertFalse(DashX.isStorageReady())
+        // Holds the load after it has published the account (storageResolved = true) and before
+        // session.ready completes, on the second read of the missing anonymous uid.
+        val afterPublish = CountDownLatch(1)
+        val anonReads = AtomicInteger(0)
+        val gatedPrefs = object : SharedPreferences by identityPrefs {
+            override fun getString(key: String?, defValue: String?): String? {
+                if (key == SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID && anonReads.incrementAndGet() == 2) {
+                    afterPublish.await()
+                }
+                return identityPrefs.getString(key, defValue)
+            }
+        }
+        resetDashXSharedPreferencesForTesting {
+            storageGate.await()
+            gatedPrefs
+        }
 
-        DashX.setIdentity("B", "tokB")
-        configure()
-        queueFile.countDown()
+        try {
+            configure()
+            storageGate.countDown()
+            awaitUntil("the published account") { DashX.account.get().storageResolved }
+            assertFalse(DashX.isStorageReady())
+
+            DashX.setIdentity("B", "tokB")
+            configure()
+        } finally {
+            afterPublish.countDown()
+        }
         runBlocking { withTimeout(5000) { DashX.awaitStorageReady() } }
         drainStorageLane()
 
         awaitUntil("the replay") { replayedFor.isNotEmpty() }
-        assertEquals(listOf<Pair<String?, String?>?>("A" to "anon-A"), replayedFor.toList())
+        assertEquals("A", replayedFor.first()?.first)
+        assertFalse(replayedFor.first()?.second.isNullOrEmpty())
     }
 
     // ---- the event queue's replay function ----

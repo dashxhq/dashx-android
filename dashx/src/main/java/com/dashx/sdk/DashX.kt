@@ -1,6 +1,8 @@
 package com.dashx.android
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageInfo
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -106,8 +108,6 @@ class DashX {
             val identityRevision: Long = 0L,
             /** Bumped when [reset] replaces the anonymous uid. */
             val anonymousUidRevision: Long = 0L,
-            /** Bumped by every change that is saved; a save arriving out of order is dropped. */
-            val storageWriteRevision: Long = 0L,
             /** False from configure() until the stored identity has been loaded. */
             val storageResolved: Boolean = true,
             /** Whether the stored token may still be restored by the load in flight. Cleared by
@@ -135,7 +135,9 @@ class DashX {
             val configureGeneration: Long,
             val initIdentityRevision: Long,
             val initAnonymousUidRevision: Long,
-            val ready: CompletableDeferred<LoadedStorage>
+            val ready: CompletableDeferred<LoadedStorage>,
+            /** Completes once this configure()'s background EventQueue file attachment has finished. */
+            val eventQueueAttached: CompletableDeferred<Unit> = CompletableDeferred(Unit)
         )
 
         private val COMPLETED_SESSION = StorageSession(
@@ -169,9 +171,6 @@ class DashX {
 
         /** Never cancelled: a save queued before [shutdown] still lands before the next configure() loads. */
         internal val storageScope = CoroutineScope(SupervisorJob() + storageDispatcher)
-
-        /** The newest save started; read and written on [storageDispatcher] only. */
-        private var lastProcessedWriteRevision: Long = -1L
 
         internal fun currentStorageSession(): StorageSession = storageSession
 
@@ -385,13 +384,13 @@ class DashX {
         // already overtaken, so they were never recorded in the preferences.
         // Guarded by [subscribeStateLock]; the unsubscribe waiting on that
         // subscribe takes them from here.
-        private val staleSubscribedTokens = LinkedHashSet<String>()
+        private val staleSubscribedTokens = LinkedHashSet<SubscribedToken>()
 
-        // Completes once the latest unsubscribe, and every one before it, has
-        // deleted the Firebase token of the subscription it found recorded, or
-        // found none. Written under [subscribeStateLock]. Not reset by
-        // [shutdown], which does not stop those deletions either. See [subscribe].
-        @Volatile private var pendingFirebaseDeletion: CompletableDeferred<Unit>? = null
+        // Active push cleanups whose Firebase token deletion has not completed yet.
+        // Guarded by [subscribeStateLock]. Not cleared by [shutdown], which does not
+        // stop those deletions either; [subscribe] waits for them before asking
+        // Firebase for a token.
+        private val pendingTokenDeletions = HashSet<CompletableDeferred<Unit>>()
 
         private val unsubscribeFlightId = AtomicInteger(0)
 
@@ -516,12 +515,11 @@ class DashX {
 
             val alreadyConfigured: Boolean
             val alreadyResolved: Boolean
-            val existingSession: StorageSession
+            val session: StorageSession
             synchronized(identityLock) {
                 val current = account.get()
                 alreadyConfigured = configured
                 alreadyResolved = current.storageResolved
-                existingSession = storageSession
                 if (!alreadyConfigured) {
                     // Held back until the queue's file is attached, so an event queued meanwhile
                     // is sent after the saved ones, not before them.
@@ -533,21 +531,31 @@ class DashX {
                         tokenPendingFromStorage = false
                     )
                     account.set(startSnapshot)
-                    val session = StorageSession(
+                    val newSession = StorageSession(
                         configureGeneration = startSnapshot.configureGeneration,
                         initIdentityRevision = startSnapshot.identityRevision,
                         initAnonymousUidRevision = startSnapshot.anonymousUidRevision,
-                        ready = CompletableDeferred()
+                        ready = CompletableDeferred(),
+                        eventQueueAttached = CompletableDeferred()
                     )
-                    storageSession = session
+                    storageSession = newSession
+                    session = newSession
                     // Queued under the lock, which every identity change takes before it queues
                     // its save: no save can reach the storage lane ahead of this load.
-                    storageScope.launch { loadFromStorage(appContext, startSnapshot, session) }
+                    storageScope.launch { loadFromStorage(appContext, startSnapshot, newSession) }
                     // Set here, not after the load: a push or a notification tap arriving while
                     // the Keystore is slow must find a configured SDK. And set last: whoever
                     // sees the SDK configured also sees the session it has to wait on.
                     configured = true
+                } else {
+                    session = storageSession
                 }
+            }
+
+            if (!alreadyConfigured) {
+                // The queue's own plain file needs no Keystore: attached once here, independently
+                // of the storage load, so events queued while Keystore stalls are saved right away.
+                attachEventQueue(appContext, session)
             }
 
             registerLifecycleObserver()
@@ -558,9 +566,12 @@ class DashX {
                 if (alreadyResolved) {
                     coroutineScope.launch {
                         // The account is published as resolved a little before the load completes.
-                        val loaded = existingSession.ready.await()
+                        val loaded = session.ready.await()
+                        session.eventQueueAttached.await()
                         getAdvertisingInfo(appContext)
-                        configureEventQueue(appContext)
+                        runCatching { EventQueue.shared().configure(appContext) }
+                            .onFailure { DashXLog.e(tag, "Failed to configure event queue: ${it.message}") }
+                        EventQueue.shared().flush()
                         PendingNotificationTracker.flush(appContext, replayIdentity = loaded.uid to loaded.anonymousUid)
                     }
                 }
@@ -580,7 +591,13 @@ class DashX {
             var pendingTerminations: List<() -> Unit> = emptyList()
             var storageWasRead = false
             try {
+                // Before the Keystore, so a logout made while it stalls finds the marker's file open.
+                val markedLogout = runCatching { LogoutMarker.readEarlier(appContext) }
+                    .onFailure { DashXLog.e(tag, "Failed to read the logout marker: ${it.message}") }
+                    .getOrNull()
                 val prefs = getDashXSharedPreferences(appContext)
+                val openedEncrypted = dashXSharedPreferencesOpenedPrimaryStore
+                val earlierLogout = markedLogout?.pendingIn(openedEncrypted)
                 // Each on its own: a failure here must not keep the identity or the event queue from starting.
                 runCatching { hydrateAdvertisingInfoCache(prefs) }
                     .onFailure { DashXLog.e(tag, "Failed to hydrate advertising cache: ${it.message}") }
@@ -594,9 +611,17 @@ class DashX {
 
                 // An unreadable value counts as missing: an unreadable uid leaves the user anonymous until
                 // the next identify, rather than failing configure() on every launch.
-                val storedUid = prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_UID)
-                val storedAnon = prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID)
-                val storedToken = prefs.getStringOrNull(SHARED_PREFERENCES_KEY_IDENTITY_TOKEN)
+                // A logout an earlier process marked stands, whether or not it reached this file.
+                val storedUid = if (earlierLogout == null) prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_UID) else null
+                val storedAnon = earlierLogout?.anonymousUid
+                    ?: prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID)
+                val storedToken = if (earlierLogout == null) prefs.getStringOrNull(SHARED_PREFERENCES_KEY_IDENTITY_TOKEN) else null
+                if (earlierLogout != null) {
+                    runCatching { saveEarlierLogout(appContext, prefs, earlierLogout, storedAnon, openedEncrypted) }
+                        .onFailure { DashXLog.e(tag, "Failed to save the earlier logout: ${it.message}") }
+                        .getOrNull()
+                        ?.let { resumePushCleanup(it) }
+                }
 
                 // Decided before the merge, so an event tracked before a reset() during the load
                 // keeps the anonymous uid it was tracked under, not the one reset() rotated to.
@@ -702,8 +727,6 @@ class DashX {
                     if (account.get().configureGeneration == session.configureGeneration) {
                         runCatching { SystemContext.detectLibraryInfo() }
                             .onFailure { DashXLog.e(tag, "Failed to detect library info: ${it.message}") }
-                        runCatching { configureEventQueue(appContext, flush = false) }
-                            .onFailure { DashXLog.e(tag, "Failed to configure event queue: ${it.message}") }
                     }
                 }
             } catch (t: Throwable) {
@@ -752,7 +775,6 @@ class DashX {
                 }
                 if (account.get().configureGeneration == session.configureGeneration) {
                     runCatching { SystemContext.detectLibraryInfo() }
-                    runCatching { configureEventQueue(appContext, flush = false) }
                 }
             } finally {
                 session.ready.complete(loaded)
@@ -796,9 +818,10 @@ class DashX {
             coroutineScope.launch {
                 if (account.get().configureGeneration != session.configureGeneration) return@launch
                 getAdvertisingInfo(appContext)
-                EventQueue.shared().flush()
                 // Recorded before configure(), so for the stored account, whoever has signed in since.
                 PendingNotificationTracker.flush(appContext, replayIdentity = loaded.uid to loaded.anonymousUid)
+                session.eventQueueAttached.await()
+                EventQueue.shared().flush()
             }
         }
 
@@ -851,29 +874,40 @@ class DashX {
             }
         }
 
-        /** Attaches the queue's file, which reads it, so off the caller's thread. */
-        private fun configureEventQueue(context: Context, flush: Boolean = true) {
-            val eventQueue = EventQueue.shared()
-            eventQueue.configure(context)
-            if (flush) eventQueue.flush()
+        /** Attaches the queue's plain file once per configure(), off the caller's thread. */
+        private fun attachEventQueue(context: Context, session: StorageSession) {
+            val job = coroutineScope.launch {
+                try {
+                    EventQueue.shared().configure(context)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    DashXLog.e(tag, "Failed to configure event queue: ${t.message}")
+                } finally {
+                    session.eventQueueAttached.complete(Unit)
+                }
+            }
+            job.invokeOnCompletion { session.eventQueueAttached.complete(Unit) }
         }
 
         /**
          * Saves [snapshot] on the storage lane, so the caller never waits for the Keystore. Called
          * under [identityLock], right after [snapshot] is published, as configure() queues its load
-         * under that lock too: the lane runs every save in the order of the changes, after this
-         * configure()'s load and before the load of any configure() after a shutdown(). It only
-         * queues, so it does no I/O and runs no host code under the lock.
-         * [AccountSnapshot.storageWriteRevision] still drops a save that would replace a newer one.
+         * under that lock too: submission under [identityLock] onto the single-lane [storageDispatcher]
+         * runs every save in the exact order of the changes, after this configure()'s load and before
+         * the load of any configure() after a shutdown(). It runs no host code under the lock, and
+         * no I/O but a logout's marker, in a plain file.
          */
-        private fun saveToStorage(snapshot: AccountSnapshot) {
+        private fun saveToStorage(snapshot: AccountSnapshot, unsubscribing: Boolean = false) {
             val ctx = context ?: run {
                 DashXLog.e(tag, "saveToStorage: context is null, configure() must be called first")
                 return
             }
+            val markedAt = if (snapshot.uid == null && snapshot.identityToken == null) {
+                LogoutMarker.mark(ctx, snapshot.anonymousUid, unsubscribing)
+            } else {
+                LogoutMarker.generation()
+            }
             storageScope.launch {
-                if (snapshot.storageWriteRevision <= lastProcessedWriteRevision) return@launch
-                lastProcessedWriteRevision = snapshot.storageWriteRevision
                 try {
                     val prefs = getDashXSharedPreferences(ctx)
                     val anonymousUid = snapshot.anonymousUid
@@ -890,13 +924,102 @@ class DashX {
                     } else {
                         snapshot.identityToken
                     }
-                    prefs.edit().apply {
+                    val edit = prefs.edit().apply {
                         putString(SHARED_PREFERENCES_KEY_ACCOUNT_UID, snapshot.uid)
                         putString(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID, anonymousUid)
                         putString(SHARED_PREFERENCES_KEY_IDENTITY_TOKEN, identityToken)
-                    }.apply()
+                    }
+                    // While a logout is marked, it is settled only once a save made after it is on disk.
+                    if (!LogoutMarker.isOnDisk()) {
+                        edit.apply()
+                    } else if (edit.commit()) {
+                        LogoutMarker.settle(ctx, markedAt, dashXSharedPreferencesOpenedPrimaryStore, snapshot.uid != null)
+                    }
                 } catch (t: Throwable) {
                     DashXLog.e(tag, "saveToStorage failed: ${t.message}")
+                }
+            }
+        }
+
+        /**
+         * Writes an earlier process's logout to the store that is open, with the subscription
+         * cleared when its reset() had yet to, then settles the marker for that store. Returns that
+         * subscription, for [resumePushCleanup], once it is cleared on disk.
+         */
+        private fun saveEarlierLogout(
+            ctx: Context,
+            prefs: SharedPreferences,
+            logout: LogoutMarker.Pending,
+            anonymousUid: String?,
+            encrypted: Boolean
+        ): SubscribedToken? {
+            val subscription = if (!logout.pushCleanup) null else {
+                prefs.getStringOrNull(SHARED_PREFERENCES_KEY_DEVICE_TOKEN)?.let {
+                    SubscribedToken(
+                        it,
+                        prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_UID),
+                        prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID)
+                    )
+                }
+            }
+            val committed = prefs.edit().apply {
+                remove(SHARED_PREFERENCES_KEY_ACCOUNT_UID)
+                remove(SHARED_PREFERENCES_KEY_IDENTITY_TOKEN)
+                anonymousUid?.let { putString(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID, it) }
+                if (logout.pushCleanup) {
+                    remove(SHARED_PREFERENCES_KEY_DEVICE_TOKEN)
+                    remove(SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION)
+                    remove(SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION)
+                }
+            }.commit()
+            if (!committed) return null
+            LogoutMarker.settle(ctx, savedAt = 0L, encrypted = encrypted, signedIn = false)
+            return subscription
+        }
+
+        /**
+         * A push cleanup resumed for an earlier process's reset(): tracks the saved token, its
+         * Firebase deletion result (null on success, error message on failure), and full cleanup
+         * completion so explicit-token subscribes during recovery wait and reconcile against
+         * Firebase's live token before registering.
+         */
+        private class RecoveredPushCleanup(
+            val savedToken: String,
+            val firebaseDeletion: Deferred<String?>,
+            val cleanupDone: Deferred<Unit>
+        )
+
+        private val recoveredPushCleanups = CopyOnWriteArrayList<RecoveredPushCleanup>()
+
+        /**
+         * Finishes the unsubscribe an earlier process's reset() did not get to: deletes the Firebase
+         * token and unsubscribes the old one for the account it was subscribed for. A subscribe waits
+         * for both, as it waits for an unsubscribe in this process, so it is sent with a new token,
+         * after the old one is unsubscribed.
+         */
+        private fun resumePushCleanup(subscription: SubscribedToken) {
+            if (!isFirebaseAvailable()) return
+            val cleanupDone = registerPendingTokenDeletion()
+            val firebaseDeletion = startFirebaseTokenDeletion()
+            recoveredPushCleanups.add(RecoveredPushCleanup(subscription.token, firebaseDeletion, cleanupDone))
+            storageScope.launch(Dispatchers.IO) {
+                try {
+                    firebaseDeletion.await()?.let {
+                        DashXLog.e(tag, "FirebaseMessaging.getInstance().deleteToken() failed: $it")
+                    }
+                    val mutation = UnsubscribeContactMutation(
+                        input = UnsubscribeContactInput(
+                            accountUid = subscription.accountUid?.let { Optional.Present(it) } ?: Optional.Absent,
+                            accountAnonymousUid = subscription.accountAnonymousUid
+                                ?.let { Optional.Present(it) } ?: Optional.Absent,
+                            value = subscription.token
+                        )
+                    )
+                    pushSubscriptionCalls.unsubscribe(mutation)
+                } catch (t: Throwable) {
+                    DashXLog.e(tag, "Failed to finish an earlier unsubscribe: ${t.message ?: t::class.java.simpleName}")
+                } finally {
+                    finishPendingTokenDeletion(cleanupDone)
                 }
             }
         }
@@ -1269,7 +1392,6 @@ class DashX {
                     sessionGeneration = current.sessionGeneration + if (isSwitch) 1 else 0,
                     tokenEpoch = current.tokenEpoch + 1,
                     identityRevision = current.identityRevision + 1,
-                    storageWriteRevision = current.storageWriteRevision + 1,
                     storageTokenEligible = awaitsStoredToken,
                     tokenPendingFromStorage = awaitsStoredToken,
                     unresolvedLogoutRevision = current.unresolvedLogoutRevision + if (isUnresolvedLogout) 1 else 0
@@ -1309,7 +1431,6 @@ class DashX {
                     identityToken = null,
                     tokenEpoch = current.tokenEpoch + 1,
                     identityRevision = current.identityRevision + 1,
-                    storageWriteRevision = current.storageWriteRevision + 1,
                     storageTokenEligible = false,
                     tokenPendingFromStorage = false
                 )
@@ -1350,7 +1471,6 @@ class DashX {
                             uid = uid,
                             identityToken = null,
                             identityRevision = current.identityRevision + 1,
-                            storageWriteRevision = current.storageWriteRevision + 1,
                             tokenPendingFromStorage = true
                         )
                         account.set(next)
@@ -1372,7 +1492,6 @@ class DashX {
                             identityToken = if (isSameUid) current.identityToken else null,
                             sessionGeneration = current.sessionGeneration + if (isSwitch) 1 else 0,
                             identityRevision = current.identityRevision + 1,
-                            storageWriteRevision = current.storageWriteRevision + 1,
                             storageTokenEligible = false,
                             tokenPendingFromStorage = false
                         )
@@ -1525,7 +1644,6 @@ class DashX {
                             installed = current.copy(
                                 identityToken = token,
                                 identityRevision = current.identityRevision + 1,
-                                storageWriteRevision = current.storageWriteRevision + 1,
                                 storageTokenEligible = false,
                                 tokenPendingFromStorage = false
                             ).also {
@@ -1642,12 +1760,11 @@ class DashX {
                     sessionGeneration = current.sessionGeneration + 1,
                     identityRevision = current.identityRevision + 1,
                     anonymousUidRevision = current.anonymousUidRevision + 1,
-                    storageWriteRevision = current.storageWriteRevision + 1,
                     storageTokenEligible = false,
                     tokenPendingFromStorage = false
                 )
                 account.set(updated)
-                saveToStorage(updated)
+                saveToStorage(updated, unsubscribing = true)
             }
 
             pendingTerminations.forEach { it() }
@@ -1697,6 +1814,7 @@ class DashX {
             // it would report or send for an identity that was never loaded.
             coroutineJob.cancel()
             endedStorageSession.ready.cancel(CancellationException("DashX was shut down"))
+            endedStorageSession.eventQueueAttached.complete(Unit)
             pushRuntime.reset()
             unregisterLifecycleObserver()
 
@@ -2088,7 +2206,8 @@ class DashX {
             occurredAt: Long = System.currentTimeMillis(),
             // The campaign taken when the event happened; otherwise this call is the event.
             campaignSnapshot: CampaignSnapshot? = null,
-            // The account an event recorded before configure() belongs to; otherwise the caller's.
+            // The account the event belongs to when the caller resolved it, as for one recorded
+            // before configure(); otherwise the caller's.
             identityOverride: Pair<String?, String?>? = null
         ): Job {
             if (!isConfigured()) {
@@ -2199,6 +2318,16 @@ class DashX {
          * launch.
          */
         fun trackAppStarted(fromBackground: Boolean = false) {
+            trackAppStarted(fromBackground, ::getPackageInfo) { launch, occurredAt, campaign, identity ->
+                trackJob(launch.name, launch.data, occurredAt = occurredAt, campaignSnapshot = campaign, identityOverride = identity)
+            }
+        }
+
+        internal fun trackAppStarted(
+            fromBackground: Boolean,
+            packageInfoProvider: (Context) -> PackageInfo,
+            onLaunch: (AppLaunchEvent, Long, CampaignSnapshot, Pair<String?, String?>) -> Unit
+        ) {
             val context = context
             if (context == null || !isConfigured()) {
                 // Leaves the stored build untouched so the install/update is reported next launch.
@@ -2210,12 +2339,18 @@ class DashX {
             val startedAt = System.currentTimeMillis()
             // Taken now too, as the web SDK takes an event's campaign when the event is tracked.
             val campaign = CampaignSnapshot(campaignSession.touch(startedAt))
+            // And the account, as track() takes it: one signed in during the load does not own this launch.
+            val session = storageSession
+            val wasReady = session.ready.isCompleted
+            val callSnapshot = account.get()
             coroutineScope.launch {
+                // The stored build is read once the storage lane has opened the preferences,
+                // rather than by opening them from here alongside it.
+                val loaded = session.ready.await()
+                val identity = if (wasReady) callSnapshot.uid to callSnapshot.anonymousUid
+                    else resolveCallIdentity(session, callSnapshot, loaded)
                 val launch = try {
-                    // The stored build is read once the storage lane has opened the preferences,
-                    // rather than by opening them from here alongside it.
-                    awaitStorageReady()
-                    val packageInfo = getPackageInfo(context)
+                    val packageInfo = packageInfoProvider(context)
                     val currentBuild = PackageInfoCompat.getLongVersionCode(packageInfo)
                     val preferences = getDashXSharedPreferences(context)
                     val previousBuild = preferences.getLongOrDefault(SHARED_PREFERENCES_KEY_BUILD, Long.MIN_VALUE)
@@ -2234,7 +2369,7 @@ class DashX {
                     DashXLog.e(tag, "Failed to build the app launch event: ${t.message}")
                     return@launch
                 }
-                trackJob(launch.name, launch.data, occurredAt = startedAt, campaignSnapshot = campaign)
+                onLaunch(launch, startedAt, campaign, identity)
             }
         }
 
@@ -2490,8 +2625,8 @@ class DashX {
             val isFirebaseAvailable: () -> Boolean,
             /** Deletes the Firebase token; returns the failure's message, or null when it was deleted. */
             val deleteFirebaseToken: suspend () -> String?,
-            /** Asks Firebase for the device's token and hands it to the callback, when there is one. */
-            val requestFirebaseToken: (onToken: (String) -> Unit) -> Unit,
+            /** Asks Firebase for the device's token and hands it to the callback, or null on failure. */
+            val requestFirebaseToken: (onResult: (String?) -> Unit) -> Unit,
             val subscribe: suspend (SubscribeContactMutation) -> ApolloResponse<SubscribeContactMutation.Data>,
             val unsubscribe: suspend (UnsubscribeContactMutation) -> ApolloResponse<UnsubscribeContactMutation.Data>
         )
@@ -2506,24 +2641,37 @@ class DashX {
                 }
             },
             deleteFirebaseToken = { deleteFirebaseToken() },
-            requestFirebaseToken = { onToken ->
-                FirebaseMessaging.getInstance().token.addOnCompleteListener(OnCompleteListener { task ->
-                    if (!task.isSuccessful) {
-                        DashXLog.e(
-                            tag, "FirebaseMessaging.getInstance().getToken() failed: $task.exception"
-                        )
-                        return@OnCompleteListener
-                    }
+            requestFirebaseToken = { onResult ->
+                try {
+                    FirebaseMessaging.getInstance().token.addOnCompleteListener(OnCompleteListener { task ->
+                        if (!task.isSuccessful) {
+                            DashXLog.e(
+                                tag, "FirebaseMessaging.getInstance().getToken() failed: ${task.exception}"
+                            )
+                            onResult(null)
+                            return@OnCompleteListener
+                        }
 
-                    val newToken = task.result
+                        val newToken = task.result
 
-                    if (newToken == null) {
-                        DashXLog.e(tag, "Didn't receive any token from Firebase.")
-                        return@OnCompleteListener
-                    }
+                        if (newToken == null) {
+                            DashXLog.e(tag, "Didn't receive any token from Firebase.")
+                            onResult(null)
+                            return@OnCompleteListener
+                        }
 
-                    onToken(newToken)
-                })
+                        onResult(newToken)
+                    })
+                } catch (t: Throwable) {
+                    // Firebase Messaging may be on the classpath while the default FirebaseApp is
+                    // uninitialized in this process; handle synchronously so both immediate and
+                    // deferred subscribe() paths fail safely instead of crashing an SDK coroutine.
+                    DashXLog.e(
+                        tag,
+                        "FirebaseMessaging.getInstance().getToken() failed: ${t.message ?: t::class.java.simpleName}"
+                    )
+                    onResult(null)
+                }
             },
             subscribe = { apolloClient.mutation(it).execute() },
             unsubscribe = { apolloClient.mutation(it).execute() }
@@ -2533,7 +2681,27 @@ class DashX {
 
         internal fun resetPushSubscriptionCallsForTesting() {
             pushSubscriptionCalls = defaultPushSubscriptionCalls()
-            synchronized(subscribeStateLock) { pendingFirebaseDeletion = null }
+            synchronized(subscribeStateLock) {
+                pendingTokenDeletions.forEach { it.complete(Unit) }
+                pendingTokenDeletions.clear()
+            }
+            recoveredPushCleanups.clear()
+        }
+
+        internal suspend fun awaitPendingTokenDeletionsForTesting() {
+            synchronized(subscribeStateLock) { pendingTokenDeletions.toList() }.forEach { it.await() }
+        }
+
+        private suspend fun fetchCurrentFirebaseToken(): String? = withContext(Dispatchers.IO) {
+            val result = CompletableDeferred<String?>()
+            try {
+                pushSubscriptionCalls.requestFirebaseToken { token -> result.complete(token) }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                DashXLog.e(tag, "Failed to request Firebase token: ${t.message ?: t::class.java.simpleName}")
+                result.complete(null)
+            }
+            result.await()
         }
 
         fun subscribe() {
@@ -2552,21 +2720,42 @@ class DashX {
             val wasReady = session.ready.isCompleted
             val callSnapshot = account.get()
             val callGen = subscribeGeneration.get()
-            fun requestTokenAndSubscribe() = pushSubscriptionCalls.requestFirebaseToken { token ->
-                subscribeInternal(token, session, wasReady, callSnapshot, callGen)
+            fun requestTokenAndSubscribe() {
+                try {
+                    pushSubscriptionCalls.requestFirebaseToken { token ->
+                        if (token != null) {
+                            subscribeInternal(
+                                token,
+                                session,
+                                wasReady,
+                                callSnapshot,
+                                callGen,
+                                reconcileRecovery = false
+                            )
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    DashXLog.e(tag, "Failed to request Firebase token: ${t.message ?: t::class.java.simpleName}")
+                }
             }
 
-            val deletion = pendingFirebaseDeletion?.takeUnless { it.isCompleted }
-            if (deletion == null) {
+            val pendingDeletions = synchronized(subscribeStateLock) { pendingTokenDeletions.toList() }
+            if (pendingDeletions.isEmpty() && wasReady) {
                 requestTokenAndSubscribe()
                 return
             }
 
             // An unsubscribe has yet to delete this device's token, as after reset() while the
-            // storage lane is busy: asked now, Firebase would hand back the token about to be
-            // deleted, and the subscribe would register a dead one.
+            // storage lane is busy, or the load may find one an earlier process's reset() left
+            // undone: asked now, Firebase would hand back the token about to be deleted, and the
+            // subscribe would register a dead one.
             coroutineScope.launch {
-                deletion.await()
+                if (!wasReady) session.ready.await()
+                val allPending = synchronized(subscribeStateLock) {
+                    (pendingDeletions + pendingTokenDeletions).distinct()
+                }
+                allPending.forEach { it.await() }
                 if (subscribeGeneration.get() != callGen) return@launch
                 requestTokenAndSubscribe()
             }
@@ -2619,7 +2808,8 @@ class DashX {
             session: StorageSession,
             wasReady: Boolean,
             callSnapshot: AccountSnapshot,
-            callGen: Int
+            callGen: Int,
+            reconcileRecovery: Boolean = true
         ) {
             val ctx = context ?: return
             coroutineScope.launch(storageDispatcher) {
@@ -2628,6 +2818,38 @@ class DashX {
                     val (uid, anonymousUid) =
                         if (loaded == null) callSnapshot.uid to callSnapshot.anonymousUid
                         else resolveCallIdentity(session, callSnapshot, loaded)
+
+                    // When this process ran reset recovery, Firebase's parameterless deleteToken()
+                    // deleted whatever token was current (including one rotated since the saved
+                    // token). Wait for the deletion and reconcile any explicit token against
+                    // Firebase's live token before registering it.
+                    if (reconcileRecovery && recoveredPushCleanups.isNotEmpty()) {
+                        val recoveries = recoveredPushCleanups.toList()
+                        var needsLiveTokenCheck = false
+                        for (recovery in recoveries) {
+                            val deletionFailure = recovery.firebaseDeletion.await()
+                            if (deletionFailure == null) {
+                                if (recovery.savedToken == token) {
+                                    DashXLog.d(tag, "Skipping subscribe: the token was deleted with an earlier reset().")
+                                    return@launch
+                                }
+                                needsLiveTokenCheck = true
+                            }
+                        }
+                        if (needsLiveTokenCheck) {
+                            val currentToken = fetchCurrentFirebaseToken()
+                            if (currentToken != token) {
+                                DashXLog.d(
+                                    tag,
+                                    "Skipping subscribe: token no longer matches Firebase's current token after reset recovery."
+                                )
+                                return@launch
+                            }
+                        }
+                        for (recovery in recoveries) {
+                            recovery.cleanupDone.await()
+                        }
+                    }
 
                     if (subscribeGeneration.get() != callGen || hasActiveUnsubscribe) return@launch
 
@@ -2711,7 +2933,24 @@ class DashX {
             hasActiveUnsubscribe = activeUnsubscribeFlights.isNotEmpty()
         }
 
-        private fun takeStaleSubscribedTokens(): List<String> = synchronized(subscribeStateLock) {
+        private fun registerPendingTokenDeletion(): CompletableDeferred<Unit> {
+            val done = CompletableDeferred<Unit>()
+            synchronized(subscribeStateLock) { pendingTokenDeletions.add(done) }
+            return done
+        }
+
+        private fun finishPendingTokenDeletion(done: CompletableDeferred<Unit>) {
+            synchronized(subscribeStateLock) { pendingTokenDeletions.remove(done) }
+            done.complete(Unit)
+        }
+
+        /**
+         * A push token the backend holds for this device, with the account it was subscribed for:
+         * an unsubscribe that takes it from another one in flight sends it for that account, not its own.
+         */
+        private data class SubscribedToken(val token: String, val accountUid: String?, val accountAnonymousUid: String?)
+
+        private fun takeStaleSubscribedTokens(): List<SubscribedToken> = synchronized(subscribeStateLock) {
             staleSubscribedTokens.toList().also { staleSubscribedTokens.clear() }
         }
 
@@ -2892,7 +3131,9 @@ class DashX {
                             // The backend has subscribed the token all the same. The unsubscribe
                             // that overtook this subscribe is waiting on it and unsubscribes it.
                             synchronized(subscribeStateLock) {
-                                if (hasActiveUnsubscribe) staleSubscribedTokens.add(token)
+                                if (hasActiveUnsubscribe) {
+                                    staleSubscribedTokens.add(SubscribedToken(token, accountUid, accountAnonymousUid))
+                                }
                             }
                             return@withContext
                         }
@@ -2941,16 +3182,13 @@ class DashX {
             return savedToken
         }
 
-        /** The subscription [unsubscribe] took from the preferences, and its Firebase token's deletion. */
-        private class TakenPushToken(val token: String?, val firebaseDeletion: Deferred<String?>?)
-
         /**
-         * Starts deleting the Firebase token, under the storage lane's scope so shutdown() does not
-         * stop it, and at once: undispatched, the deletion is requested before this returns.
-         * Completes with the failure's message, or null when the token was deleted.
+         * Starts deleting the Firebase token under the storage scope so shutdown() does not stop
+         * it, and at once: undispatched, the deletion is requested before this returns, then
+         * completes off the storage lane. Returns the failure's message, or null on success.
          */
         private fun startFirebaseTokenDeletion(): Deferred<String?> =
-            storageScope.async(start = CoroutineStart.UNDISPATCHED) {
+            storageScope.async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
                 try {
                     pushSubscriptionCalls.deleteFirebaseToken()
                 } catch (t: Throwable) {
@@ -3023,175 +3261,154 @@ class DashX {
             val wasReady = session.ready.isCompleted
             val callSnapshot = account.get()
             val flightId = unsubscribeFlightId.incrementAndGet()
+            val deletionDone = CompletableDeferred<Unit>()
             // One step under the lock: a subscribe is either already counted in the deferred
             // captured here, or finds the guard set and the generation moved.
-            val firebaseDeletionDone = CompletableDeferred<Unit>()
-            val earlierFirebaseDeletion: CompletableDeferred<Unit>?
             val inFlightSubscribes = synchronized(subscribeStateLock) {
                 acquireActiveUnsubscribeGuard(flightId)
                 // Bumped so an in-flight subscribe response landing after the guard
                 // clears still recognizes itself as stale and skips the cache write.
                 subscribeGeneration.incrementAndGet()
-                earlierFirebaseDeletion = pendingFirebaseDeletion
-                pendingFirebaseDeletion = firebaseDeletionDone
+                pendingTokenDeletions.add(deletionDone)
                 inFlightSubscribesIdle
             }
-
             val callScope = coroutineScope
 
-            // The recorded subscription is cleared on the storage lane, ahead of any subscribe
-            // called after this, and under its scope, which shutdown() does not cancel: reset()
-            // followed at once by shutdown() still leaves no subscription recorded for the next
-            // account, and the Firebase token's deletion is under way. The backend and the host
-            // are left to the rest, which stops with the SDK.
-            val taken = CompletableDeferred<TakenPushToken?>()
-            // The deletion the rest of the unsubscribe starts, for a token a subscribe in flight
-            // got accepted, when the lane found none recorded: null once it is known there is none.
-            val laterFirebaseDeletion = CompletableDeferred<Deferred<String?>?>()
+            // One operation owns the entire unsubscribe. Local cleanup (clearing the saved token
+            // and deleting the Firebase token) runs on storageScope so shutdown() does not cut it
+            // short; backend mutations and host callbacks run on callScope so shutdown() cancels them.
             storageScope.launch {
-                var firebaseDeletion: Deferred<String?>? = null
-                var deletionLeftToTheRest = false
                 try {
+                    // Phase 1 (on storageDispatcher, ahead of any subscribe called after this):
                     val savedToken = try {
                         takeSavedDeviceToken(ctx)
                     } catch (t: Throwable) {
                         val message = "Failed to clear the recorded push subscription: ${t.message ?: t::class.java.simpleName}"
                         DashXLog.e(tag, message)
                         releaseActiveUnsubscribeGuard(flightId)
+                        finishPendingTokenDeletion(deletionDone)
                         callScope.launch(callbackDispatcher) { hostCallback { onError?.invoke(DashXError.NetworkError(message)) } }
-                        taken.complete(null)
                         return@launch
                     }
+
                     if (savedToken == null && inFlightSubscribes == null) {
                         // Released here, still on the lane, so a subscribe queued right behind this goes through.
                         releaseActiveUnsubscribeGuard(flightId)
+                        finishPendingTokenDeletion(deletionDone)
                         reportNothingToUnsubscribe(callScope, onSuccess)
-                        taken.complete(null)
                         return@launch
                     }
-                    firebaseDeletion = savedToken?.let { startFirebaseTokenDeletion() }
-                    deletionLeftToTheRest = firebaseDeletion == null
-                    taken.complete(TakenPushToken(savedToken, firebaseDeletion))
-                } finally {
-                    if (!deletionLeftToTheRest) laterFirebaseDeletion.complete(null)
-                    // The lane's own deletion is waited for directly, not through
-                    // laterFirebaseDeletion: shutdown() may end the rest before the lane runs.
-                    // Undispatched, so it completes here when there is nothing left to wait for,
-                    // and off the lane, which a slow load may hold.
-                    val deletion = firebaseDeletion
-                    storageScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
-                        earlierFirebaseDeletion?.await()
-                        deletion?.await()
-                        laterFirebaseDeletion.await()?.await()
-                        firebaseDeletionDone.complete(Unit)
-                    }
-                }
-            }
 
-            val job = callScope.launch(Dispatchers.IO) {
-                try {
-                    // Null when the lane has already finished the unsubscribe.
-                    val recorded = taken.await() ?: return@launch
-                    val (uid, anonymousUid) =
-                        if (wasReady) callSnapshot.uid to callSnapshot.anonymousUid
-                        else resolveCallIdentity(session, callSnapshot, session.ready.await())
+                    // Start Firebase deletion promptly while on the lane when a token is already known.
+                    val initialDeletion = savedToken?.let { startFirebaseTokenDeletion() }
 
-                    // Every token the backend holds for this device: the recorded one, and any a
-                    // subscribe in flight got accepted. Such a subscribe has, by the time it
-                    // completes, either recorded its token just before the generation moved,
-                    // or been answered after and left the token it did not record.
-                    val tokens = LinkedHashSet<String>()
-                    recorded.token?.let { tokens.add(it) }
-                    suspend fun collectFromInFlightSubscribes() {
-                        inFlightSubscribes?.await()
-                        withContext(storageDispatcher) { takeSavedDeviceToken(ctx) }?.let { tokens.add(it) }
-                        tokens.addAll(takeStaleSubscribedTokens())
-                    }
+                    // Phase 2 (off storageDispatcher; local cleanup still survives shutdown()):
+                    withContext(Dispatchers.IO) {
+                        var lateSavedToken: String? = null
+                        val staleTokens = LinkedHashSet<SubscribedToken>()
+                        var inFlightDrained = false
+                        suspend fun drainInFlightSubscribes() {
+                            if (inFlightDrained) return
+                            inFlightDrained = true
+                            inFlightSubscribes?.await()
+                            lateSavedToken = withContext(storageDispatcher) { takeSavedDeviceToken(ctx) }
+                            staleTokens.addAll(takeStaleSubscribedTokens())
+                        }
 
-                    val firebaseDeletion = recorded.firebaseDeletion ?: run {
-                        collectFromInFlightSubscribes()
-                        if (tokens.isEmpty()) {
+                        val firebaseDeletion = initialDeletion ?: run {
+                            drainInFlightSubscribes()
+                            if (lateSavedToken == null && staleTokens.isEmpty()) {
+                                releaseActiveUnsubscribeGuard(flightId)
+                                finishPendingTokenDeletion(deletionDone)
+                                reportNothingToUnsubscribe(callScope, onSuccess)
+                                return@withContext
+                            }
+                            startFirebaseTokenDeletion()
+                        }
+
+                        val firebaseFailure = firebaseDeletion.await()
+                        finishPendingTokenDeletion(deletionDone)
+
+                        // Phase 3 (backend cleanup & terminal callback — cancelled by shutdown()):
+                        if (!callScope.isActive) return@withContext
+                        callScope.launch(Dispatchers.IO) {
+                            val (uid, anonymousUid) =
+                                if (wasReady) callSnapshot.uid to callSnapshot.anonymousUid
+                                else resolveCallIdentity(session, callSnapshot, session.ready.await())
+
+                            if (firebaseFailure != null) {
+                                DashXLog.e(tag, "FirebaseMessaging.getInstance().deleteToken() failed: $firebaseFailure")
+                                withContext(callbackDispatcher) {
+                                    hostCallback {
+                                        onError?.invoke(DashXError.NetworkError("Firebase deleteToken failed: $firebaseFailure"))
+                                    }
+                                }
+                            }
+                            // After a Firebase failure the backend is still cleaned up, best effort:
+                            // the local cache is already cleared, so without this it would linger
+                            // Subscribed with no retry handle. The consumer has had its onError,
+                            // with the guard still held, as the unsubscribe is not over.
+                            val reportResult = firebaseFailure == null
+
+                            // Subscribes started before this call drain first — required so the
+                            // backend sees subscribe → unsubscribe in order.
+                            drainInFlightSubscribes()
+
+                            val tokens = LinkedHashSet<SubscribedToken>()
+                            savedToken?.let { tokens.add(SubscribedToken(it, uid, anonymousUid)) }
+                            lateSavedToken?.let { tokens.add(SubscribedToken(it, uid, anonymousUid)) }
+                            tokens.addAll(staleTokens)
+
+                            var anyUnsubscribed = false
+                            var failed = false
+                            var firstError: DashXError? = null
+                            for ((token, tokenUid, tokenAnonymousUid) in tokens) {
+                                val mutation = UnsubscribeContactMutation(
+                                    input = UnsubscribeContactInput(
+                                        accountUid = tokenUid?.let { Optional.Present(it) } ?: Optional.Absent,
+                                        accountAnonymousUid = tokenAnonymousUid?.let { Optional.Present(it) } ?: Optional.Absent,
+                                        value = token
+                                    )
+                                )
+                                val response = try {
+                                    pushSubscriptionCalls.unsubscribe(mutation)
+                                } catch (t: Throwable) {
+                                    if (t is CancellationException) throw t
+                                    val errorMsg = "Mutation execute failed: ${t.message ?: t::class.java.simpleName}"
+                                    DashXLog.e(tag, errorMsg)
+                                    failed = true
+                                    if (firstError == null) firstError = DashXError.NetworkError(errorMsg)
+                                    continue
+                                }
+                                val rejected = hasApolloErrors(response.errors, response.exception) { error ->
+                                    if (firstError == null) firstError = error
+                                }
+                                if (rejected) {
+                                    failed = true
+                                } else {
+                                    val success = response.data?.unsubscribeContact?.success ?: false
+                                    DashXLog.d(tag, "Unsubscribed $token (success=$success).")
+                                    if (success) anyUnsubscribed = true
+                                }
+                            }
+
+                            // Released before the host hears of it, so a subscribe from the callback goes through.
                             releaseActiveUnsubscribeGuard(flightId)
-                            reportNothingToUnsubscribe(callScope, onSuccess)
-                            return@launch
-                        }
-                        startFirebaseTokenDeletion().also { laterFirebaseDeletion.complete(it) }
-                    }
-
-                    val firebaseFailure = firebaseDeletion.await()
-                    if (firebaseFailure != null) {
-                        DashXLog.e(tag, "FirebaseMessaging.getInstance().deleteToken() failed: $firebaseFailure")
-                        withContext(callbackDispatcher) {
-                            hostCallback {
-                                onError?.invoke(DashXError.NetworkError("Firebase deleteToken failed: $firebaseFailure"))
+                            if (reportResult) {
+                                val error = firstError
+                                withContext(callbackDispatcher) {
+                                    hostCallback {
+                                        if (!failed) onSuccess?.invoke(anyUnsubscribed)
+                                        else if (error != null) onError?.invoke(error)
+                                    }
+                                }
                             }
-                        }
-                    }
-                    // After a Firebase failure the backend is still cleaned up, best effort: the
-                    // local cache is already cleared, so without this it would linger Subscribed
-                    // with no retry handle. The consumer has had its onError, with the guard
-                    // still held, as the unsubscribe is not over.
-                    val reportResult = firebaseFailure == null
-
-                    // Subscribes started before this call drain first — required so the
-                    // backend sees subscribe → unsubscribe in order.
-                    collectFromInFlightSubscribes()
-
-                    var anyUnsubscribed = false
-                    var failed = false
-                    var firstError: DashXError? = null
-                    for (token in tokens) {
-                        val mutation = UnsubscribeContactMutation(
-                            input = UnsubscribeContactInput(
-                                accountUid = uid?.let { Optional.Present(it) } ?: Optional.Absent,
-                                accountAnonymousUid = anonymousUid?.let { Optional.Present(it) } ?: Optional.Absent,
-                                value = token
-                            )
-                        )
-                        val response = try {
-                            pushSubscriptionCalls.unsubscribe(mutation)
-                        } catch (t: Throwable) {
-                            if (t is CancellationException) throw t
-                            val errorMsg = "Mutation execute failed: ${t.message ?: t::class.java.simpleName}"
-                            DashXLog.e(tag, errorMsg)
-                            failed = true
-                            if (firstError == null) firstError = DashXError.NetworkError(errorMsg)
-                            continue
-                        }
-                        val rejected = hasApolloErrors(response.errors, response.exception) { error ->
-                            if (firstError == null) firstError = error
-                        }
-                        if (rejected) {
-                            failed = true
-                        } else {
-                            val success = response.data?.unsubscribeContact?.success ?: false
-                            DashXLog.d(tag, "Unsubscribed $token (success=$success).")
-                            if (success) anyUnsubscribed = true
-                        }
-                    }
-
-                    // The unsubscribe is over once the backend has answered: released before
-                    // the host hears of it, so a subscribe it makes from its callback goes through.
-                    releaseActiveUnsubscribeGuard(flightId)
-                    if (reportResult) {
-                        val error = firstError
-                        withContext(callbackDispatcher) {
-                            hostCallback {
-                                if (!failed) onSuccess?.invoke(anyUnsubscribed)
-                                else if (error != null) onError?.invoke(error)
-                            }
-                        }
+                        }.join()
                     }
                 } finally {
                     releaseActiveUnsubscribeGuard(flightId)
+                    finishPendingTokenDeletion(deletionDone)
                 }
-            }
-            // Catches the case where the body never executed at all (scope cancelled before
-            // dispatch) — what a body-internal try/finally cannot.
-            job.invokeOnCompletion {
-                releaseActiveUnsubscribeGuard(flightId)
-                // Ended, by completing or by shutdown(), without starting a deletion of its own.
-                laterFirebaseDeletion.complete(null)
             }
         }
 
