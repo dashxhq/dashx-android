@@ -4,17 +4,31 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 
 ## [Unreleased]
 
+### Added
+
+- **Recovery of an interrupted logout.** On the next launch, DashX can recover a logout interrupted
+  before its identity write completed and resume push cleanup for an interrupted `reset()`.
+
+### Changed
+
+- **`DashX.getIdentityToken()` and `DashX.hasIdentityToken` may return `null` / `false` right after
+  `DashX.configure()`.** The stored identity is now loaded in the background, so these synchronous
+  getters see it only once the load completes, or after an explicit `setIdentity()`. Operations
+  that need the stored identity wait automatically.
+- **`subscribe()` registers the device for the account that was current when it was called**, not
+  the one current when Firebase returns the token. A `reset()`, `unsubscribe()` or account switch
+  made in between drops that subscribe; call `subscribe()` again for the new account.
+
 ### Fixed
 
-- **`DashX.configure()` no longer blocks the main thread on Android Keystore or heavy startup I/O.**
-  Opening `EncryptedSharedPreferences` (and migrating legacy preferences, loading the offline
-  event queue, flushing pending notification tracking, and discovering library info providers) now
-  runs on a background IO lane instead of synchronously inside `Application.onCreate()`. This
-  eliminates startup ANRs when Android's `keystore2` service is slow or busy, including background
-  process starts triggered by push notifications. Note: the synchronous `DashX.getIdentityToken()`
-  and `DashX.hasIdentityToken` getters may return `null` / `false` if called immediately after
-  `DashX.configure()` before background storage load completes (and before an explicit
-  `setIdentity()`); all asynchronous SDK operations automatically wait for storage load to finish.
+- **`DashX.configure()` now opens encrypted preferences and loads the stored identity off the main
+  thread, avoiding startup ANRs caused by a stalled Android Keystore**, including on background
+  process starts triggered by push notifications. Loading the offline event queue, replaying
+  pending notification tracking and discovering library info providers also moved to the
+  background.
+- **Calling `subscribe()` immediately after `reset()` or `unsubscribe()` now waits for pending
+  cleanup before requesting the current FCM token**, instead of being dropped. This applies to the
+  no-argument overload.
 - **`setIdentity()`, `setIdentityTokenProvider()`, `reset()`, `subscribe()`, `unsubscribe()`,
   `SystemContext.fetchSystemContext()`, and `PermissionUtils` no longer block the main thread on
   Keystore initialization.** Storage loads and writes run on a serialized background lane,
