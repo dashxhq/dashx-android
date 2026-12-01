@@ -386,10 +386,11 @@ class DashX {
         // subscribe takes them from here.
         private val staleSubscribedTokens = LinkedHashSet<SubscribedToken>()
 
-        // Active push cleanups whose Firebase token deletion has not completed yet.
-        // Guarded by [subscribeStateLock]. Not cleared by [shutdown], which does not
-        // stop those deletions either; [subscribe] waits for them before asking
-        // Firebase for a token.
+        // Push cleanups still running: the Firebase token deletion and, unless
+        // [shutdown] cancels it, the backend unsubscribe after it. Guarded by
+        // [subscribeStateLock]. Not cleared by [shutdown], which does not stop
+        // those deletions either; [subscribe] waits for them before asking
+        // Firebase for a token, so it is not dropped by the unsubscribe guard.
         private val pendingTokenDeletions = HashSet<CompletableDeferred<Unit>>()
 
         private val unsubscribeFlightId = AtomicInteger(0)
@@ -3327,7 +3328,6 @@ class DashX {
                         }
 
                         val firebaseFailure = firebaseDeletion.await()
-                        finishPendingTokenDeletion(deletionDone)
 
                         // Phase 3 (backend cleanup & terminal callback — cancelled by shutdown()):
                         if (!callScope.isActive) return@withContext
@@ -3394,6 +3394,7 @@ class DashX {
 
                             // Released before the host hears of it, so a subscribe from the callback goes through.
                             releaseActiveUnsubscribeGuard(flightId)
+                            finishPendingTokenDeletion(deletionDone)
                             if (reportResult) {
                                 val error = firstError
                                 withContext(callbackDispatcher) {

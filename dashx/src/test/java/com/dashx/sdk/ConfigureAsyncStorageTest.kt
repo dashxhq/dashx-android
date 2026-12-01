@@ -205,6 +205,7 @@ class ConfigureAsyncStorageTest {
     private fun acceptPushSubscriptions(
         deleteFirebaseToken: suspend () -> String? = { null },
         beforeSubscribeIsAnswered: suspend () -> Unit = {},
+        beforeUnsubscribeIsAnswered: suspend () -> Unit = {},
         /** Tokens the backend finds a subscribed contact for; for any other it answers `success: false`. */
         knownTokens: Set<String> = emptySet(),
         /** The token Firebase hands out when asked. */
@@ -229,6 +230,7 @@ class ConfigureAsyncStorageTest {
             },
             unsubscribe = { mutation ->
                 unsubscribes.add(mutation)
+                beforeUnsubscribeIsAnswered()
                 val found = mutation.input.value in knownTokens
                 ApolloResponse.Builder(mutation, UUID.randomUUID())
                     .data(UnsubscribeContactMutation.Data(UnsubscribeContactMutation.UnsubscribeContact(success = found)))
@@ -1088,6 +1090,45 @@ class ConfigureAsyncStorageTest {
         awaitUntil("the subscribe") { subscribes.isNotEmpty() }
         assertEquals("new", subscribes[0].input.value)
         assertEquals(listOf("old"), unsubscribes.map { it.input.value })
+    }
+
+    @Test
+    fun aSubscribeCalledDuringAnUnsubscribe_asksFirebaseOnceTheBackendIsCleanedUp_notOnceTheHostHasHeard() {
+        storeDeviceToken("old")
+        val unsubscribeSent = CountDownLatch(1)
+        val unsubscribeAnswered = CompletableDeferred<Unit>()
+        val tokenRequests = AtomicInteger(0)
+        acceptPushSubscriptions(
+            beforeUnsubscribeIsAnswered = {
+                unsubscribeSent.countDown()
+                unsubscribeAnswered.await()
+            },
+            onFirebaseTokenRequested = { onToken ->
+                tokenRequests.incrementAndGet()
+                onToken("new")
+            }
+        )
+        val callbacks = QueuedDispatcher()
+        val unsubscribed = AtomicBoolean(false)
+        configure()
+        releaseStorage()
+        DashX.setCallbackDispatcher(callbacks)
+
+        DashX.unsubscribe(onSuccess = { unsubscribed.set(true) })
+        assertTrue(unsubscribeSent.await(5, TimeUnit.SECONDS))
+        DashX.subscribe()
+        settleSubscribes()
+        assertEquals("not while the old token is still being unsubscribed", 0, tokenRequests.get())
+
+        unsubscribeAnswered.complete(Unit)
+        awaitUntil("the subscribe") { subscribes.any { it.input.value == "new" } }
+        assertEquals(1, tokenRequests.get())
+        assertFalse("the terminal callback is still queued", unsubscribed.get())
+
+        awaitUntil("the terminal callback") {
+            callbacks.runAll()
+            unsubscribed.get()
+        }
     }
 
     @Test
