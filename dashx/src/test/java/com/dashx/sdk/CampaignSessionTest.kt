@@ -108,4 +108,35 @@ class CampaignSessionTest {
 
         assertNull(CampaignSession(prefs).touch(minute))
     }
+
+    @Test
+    fun activityOnlyEvents_areSavedAtMostOncePerInterval() {
+        val interval = CampaignSession.ACTIVITY_SAVE_INTERVAL_MS
+        val idle = CampaignSession.IDLE_TIMEOUT_MS
+
+        val prefs = InMemorySharedPreferences()
+        val session = CampaignSession(prefs)
+        session.set(spring, 0)
+        session.touch(0)
+        session.touch(interval - 1)
+        // Unsaved: a restart sees the activity at 0, so the session has ended by the idle timeout.
+        assertNull(CampaignSession(prefs).touch(idle))
+
+        val spaced = InMemorySharedPreferences()
+        CampaignSession(spaced).apply {
+            set(spring, 0)
+            touch(0)
+            touch(interval)
+        }
+        assertEquals(spring, CampaignSession(spaced).touch(idle))
+
+        // A campaign change is saved at once, however recent the last write.
+        val changed = InMemorySharedPreferences()
+        val summer = DashXCampaign(source = "ads")
+        CampaignSession(changed).apply {
+            touch(0)
+            touch(1, landing = summer)
+        }
+        assertEquals(summer, CampaignSession(changed).touch(2))
+    }
 }

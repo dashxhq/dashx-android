@@ -38,6 +38,10 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
 
     private var startedAt: Long? = null
     private var lastActivityAt: Long? = null
+
+    /** The [lastActivityAt] on disk; a later one is written once it is [ACTIVITY_SAVE_INTERVAL_MS] ahead. */
+    private var savedActivityAt: Long? = null
+
     private var campaign: DashXCampaign? = null
 
     /**
@@ -94,6 +98,8 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         val last = lastActivityAt
         val isActive = started != null && last != null &&
             now - last < IDLE_TIMEOUT_MS && now - started < MAX_LENGTH_MS
+        val previousCampaign = campaign
+        val hadLanding = landingSetAt != null
         if (!isActive) {
             startedAt = now
             // A campaign set without an event in the idle timeout since is a visit that ended.
@@ -103,7 +109,9 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         lastActivityAt = now
         if (landing != null) campaign = landing
         landingSetAt = null
-        save()
+        val saved = savedActivityAt
+        val onlyActivityChanged = isActive && !hadLanding && campaign == previousCampaign
+        if (!onlyActivityChanged || saved == null || now < saved || now - saved >= ACTIVITY_SAVE_INTERVAL_MS) save()
         return campaign
     }
 
@@ -148,6 +156,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
             content = prefs.getStringOrNull(KEY_CONTENT) ?: ""
         ).takeUnless { it.isEmpty() }
         landingSetAt = prefs.getLongOrDefault(KEY_LANDING_SET_AT, -1).takeIf { it >= 0 && campaign != null }
+        savedActivityAt = lastActivityAt
     }
 
     /** Never throws: it runs on every event, including the crash event in the uncaught-exception handler. */
@@ -165,6 +174,7 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
                 putString(KEY_CONTENT, campaign?.content)
                 landingSetAt?.let { putLong(KEY_LANDING_SET_AT, it) } ?: remove(KEY_LANDING_SET_AT)
             }.apply()
+            savedActivityAt = lastActivityAt
         }.onFailure { error -> runCatching { DashXLog.e("CampaignSession", "Failed to save the campaign session: ${error.message}") } }
     }
 
@@ -172,6 +182,13 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         const val IDLE_TIMEOUT_MS = 30 * 60 * 1000L
 
         const val MAX_LENGTH_MS = 24 * 60 * 60 * 1000L
+
+        /**
+         * An event that changes only the activity time is written at most this often: pending
+         * writes are drained on the main thread when an Activity pauses or stops. A process killed
+         * in between restarts with a session this much closer to its idle timeout.
+         */
+        const val ACTIVITY_SAVE_INTERVAL_MS = 10 * 1000L
 
         /**
          * A plain file of its own: the session is not identity, and every event writes it, so it
