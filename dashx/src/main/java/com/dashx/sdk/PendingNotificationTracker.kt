@@ -35,7 +35,9 @@ internal object PendingNotificationTracker {
         val messageId: String? = null,
         val status: String? = null,
         val event: String? = null,
-        val data: Map<String, String>? = null
+        val data: Map<String, String>? = null,
+        /** The campaign when the event happened, sent on replay. */
+        val campaign: DashXCampaign? = null
     ) {
         companion object {
             const val KIND_MESSAGE = "message"
@@ -54,13 +56,13 @@ internal object PendingNotificationTracker {
     internal var isConfiguredProvider: () -> Boolean = { DashX.isConfigured() }
     internal var messageReplay: (String, TrackMessageStatus, String) -> Unit =
         { id, status, timestamp -> DashX.trackMessage(id, status, timestamp) }
-    internal var eventReplay: (String, HashMap<String, String>) -> Unit =
-        { event, data -> DashX.track(event, data) }
+    internal var eventReplay: (String, HashMap<String, String>, DashXCampaign?) -> Unit =
+        { event, data, campaign -> DashX.trackJob(event, data, campaignSnapshot = CampaignSnapshot(campaign)) }
 
     internal fun resetSeamsForTesting() {
         isConfiguredProvider = { DashX.isConfigured() }
         messageReplay = { id, status, timestamp -> DashX.trackMessage(id, status, timestamp) }
-        eventReplay = { event, data -> DashX.track(event, data) }
+        eventReplay = { event, data, campaign -> DashX.trackJob(event, data, campaignSnapshot = CampaignSnapshot(campaign)) }
     }
 
     // --- Public API (production, Context-backed) ---
@@ -68,8 +70,8 @@ internal object PendingNotificationTracker {
     fun enqueueMessage(context: Context, id: String, status: TrackMessageStatus) =
         enqueueMessage(SharedPrefsStore(context), id, status)
 
-    fun enqueueEvent(context: Context, event: String, data: HashMap<String, String>) =
-        enqueueEvent(SharedPrefsStore(context), event, data)
+    fun enqueueEvent(context: Context, event: String, data: HashMap<String, String>, campaign: DashXCampaign? = null) =
+        enqueueEvent(SharedPrefsStore(context), event, data, campaign)
 
     fun flush(context: Context) = flush(SharedPrefsStore(context))
 
@@ -87,7 +89,12 @@ internal object PendingNotificationTracker {
         )
     }
 
-    internal fun enqueueEvent(store: PendingStore, event: String, data: HashMap<String, String>) {
+    internal fun enqueueEvent(
+        store: PendingStore,
+        event: String,
+        data: HashMap<String, String>,
+        campaign: DashXCampaign? = null
+    ) {
         append(
             store,
             Entry(
@@ -95,7 +102,8 @@ internal object PendingNotificationTracker {
                 // Navigation events stamp their tap time into `data["timestamp"]`; preserve it.
                 timestamp = data["timestamp"] ?: nowIso(),
                 event = event,
-                data = data
+                data = data,
+                campaign = campaign
             )
         )
     }
@@ -142,7 +150,7 @@ internal object PendingNotificationTracker {
                 }
                 Entry.KIND_EVENT -> {
                     val event = entry.event ?: return
-                    eventReplay(event, HashMap(entry.data ?: emptyMap()))
+                    eventReplay(event, HashMap(entry.data ?: emptyMap()), entry.campaign)
                 }
             }
         } catch (e: Throwable) {

@@ -1,6 +1,7 @@
 package com.dashx.android.utils
 
 import com.apollographql.apollo.api.Optional
+import com.dashx.android.DashXCampaign
 import com.dashx.android.graphql.generated.type.SystemContextAppInput
 import com.dashx.android.graphql.generated.type.SystemContextCampaignInput
 import com.dashx.android.graphql.generated.type.SystemContextDeviceInput
@@ -20,7 +21,11 @@ import org.json.JSONObject
  */
 object SystemContextMapper {
 
-    fun toSystemContextInput(json: JSONObject): SystemContextInput {
+    fun toSystemContextInput(json: JSONObject): SystemContextInput =
+        toSystemContextInputWithCampaign(json, optJsonObject(json, "campaign")?.let { campaignFrom(it) })
+
+    /** As [toSystemContextInput], with the event's [campaign] in place of any in [json]. */
+    internal fun toSystemContextInputWithCampaign(json: JSONObject, campaign: DashXCampaign?): SystemContextInput {
         return SystemContextInput(
             ipV4 = json.optString(SystemContextConstants.IPV4, ""),
             ipV6 = optStringOrAbsent(json, SystemContextConstants.IPV6),
@@ -33,7 +38,7 @@ object SystemContextMapper {
             library = optJsonObject(json, SystemContextConstants.LIBRARY)?.let { o -> Optional.Present(toLibrary(o)) } ?: Optional.Absent,
             network = optJsonObject(json, SystemContextConstants.NETWORK)?.let { o -> Optional.Present(toNetwork(o)) } ?: Optional.Absent,
             screen = optJsonObject(json, SystemContextConstants.SCREEN)?.let { o -> Optional.Present(toScreen(o)) } ?: Optional.Absent,
-            campaign = optJsonObject(json, "campaign")?.let { o -> Optional.Present(toCampaign(o)) } ?: Optional.Absent,
+            campaign = campaign?.let { Optional.Present(toCampaign(it)) } ?: Optional.Absent,
             location = optJsonObject(json, SystemContextConstants.LOCATION)?.let { o -> Optional.Present(toLocation(o)) } ?: Optional.Absent
         )
     }
@@ -84,12 +89,20 @@ object SystemContextMapper {
         density = o.optDouble(SystemContextConstants.DENSITY, 0.0)
     )
 
-    private fun toCampaign(o: JSONObject): SystemContextCampaignInput = SystemContextCampaignInput(
+    private fun campaignFrom(o: JSONObject): DashXCampaign = DashXCampaign(
         name = o.optString("name", ""),
         source = o.optString("source", ""),
         medium = o.optString("medium", ""),
         term = o.optString("term", ""),
         content = o.optString("content", "")
+    )
+
+    private fun toCampaign(c: DashXCampaign): SystemContextCampaignInput = SystemContextCampaignInput(
+        name = c.name,
+        source = c.source,
+        medium = c.medium,
+        term = c.term,
+        content = c.content
     )
 
     private fun toLocation(o: JSONObject): SystemContextLocationInput {

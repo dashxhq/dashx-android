@@ -38,12 +38,31 @@ class PendingNotificationTrackerTest {
         configured = false
         PendingNotificationTracker.isConfiguredProvider = { configured }
         PendingNotificationTracker.messageReplay = { id, _, _ -> replayedMessages.add(id) }
-        PendingNotificationTracker.eventReplay = { event, _ -> replayedEvents.add(event) }
+        PendingNotificationTracker.eventReplay = { event, _, _ -> replayedEvents.add(event) }
     }
 
     @After
     fun tearDown() {
         PendingNotificationTracker.resetSeamsForTesting()
+    }
+
+    @Test
+    fun `event keeps its campaign through storage, and entries saved without one still load`() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val serializer = kotlinx.serialization.builtins.ListSerializer(PendingNotificationTracker.Entry.serializer())
+        val campaign = DashXCampaign(name = "spring", source = "push")
+        val store = InMemoryStore()
+        PendingNotificationTracker.enqueueEvent(store, "Deep Link Opened", hashMapOf("timestamp" to "t"), campaign)
+        val saved = json.encodeToString(serializer, store.read())
+        val legacy = """[{"kind":"event","timestamp":"t","event":"Push Notification Tapped","data":{}}]"""
+        store.write(json.decodeFromString(serializer, saved) + json.decodeFromString(serializer, legacy))
+        val replayed = CopyOnWriteArrayList<Pair<String, DashXCampaign?>>()
+        PendingNotificationTracker.eventReplay = { event, _, c -> replayed.add(event to c) }
+
+        configured = true
+        PendingNotificationTracker.flush(store)
+
+        assertEquals(listOf("Deep Link Opened" to campaign, "Push Notification Tapped" to null), replayed.toList())
     }
 
     @Test

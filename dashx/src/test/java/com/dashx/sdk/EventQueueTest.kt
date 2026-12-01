@@ -103,6 +103,74 @@ class EventQueueTest {
         assertEquals(1700000000123, withTimeout(5000) { replayedAt.await() })
     }
 
+    // --- Campaign ---
+
+    @Test
+    fun campaign_isSavedWithTheEvent_andReplayedAfterRestart() = runBlocking {
+        val prefs = InMemorySharedPreferences()
+        val campaign = DashXCampaign(name = "spring", source = "newsletter", medium = "email")
+        val first = EventQueue.shared()
+        first.configure(prefs)
+        first.stop()
+        first.enqueueWithCampaign("signup", null, "u1", null, 1700000000123, campaign)
+        EventQueue.resetForTesting()
+
+        val queue = EventQueue.shared()
+        queue.configure(prefs)
+        val replayed = CompletableDeferred<DashXCampaign?>()
+        queue.setTrackFunctions { _, _, _, _, _, c ->
+            replayed.complete(c)
+            true
+        }
+        queue.flush()
+
+        assertEquals(campaign, withTimeout(5000) { replayed.await() })
+    }
+
+    @Test
+    fun queueSavedBeforeCampaigns_stillLoads() = runBlocking {
+        val prefs = InMemorySharedPreferences()
+        val old = listOf(EventQueue.QueuedEvent(event = "legacy", accountUid = "u1", enqueuedAt = 42))
+        prefs.edit().putString("queued_events", json.encodeToString(old)).apply()
+        val queue = EventQueue.shared()
+        queue.configure(prefs)
+        val replayed = CompletableDeferred<Pair<String, DashXCampaign?>>()
+        queue.setTrackFunctions { event, _, _, _, _, c ->
+            replayed.complete(event to c)
+            true
+        }
+        queue.flush()
+
+        assertEquals("legacy" to null, withTimeout(5000) { replayed.await() })
+    }
+
+    @Test
+    fun trackFunctionSetAfterTheSdks_stillReplays() = runBlocking {
+        val queue = EventQueue.shared()
+        queue.setTrackFunctions { _, _, _, _, _, _ -> fail("the caller's trackFunction must win"); true }
+        val replayed = CompletableDeferred<String>()
+        queue.trackFunction = { event, _, _, _, _ ->
+            replayed.complete(event)
+            true
+        }
+
+        queue.enqueueWithCampaign("custom", null, null, null, 1L, DashXCampaign(source = "ads"))
+
+        assertEquals("custom", withTimeout(5000) { replayed.await() })
+    }
+
+    @Test
+    fun publicQueueApi_keepsItsPreCampaignJvmShape() {
+        val ctor = EventQueue.QueuedEvent::class.java.constructors.map { c -> c.parameterTypes.map { it.simpleName } }
+        assertTrue(ctor.contains(listOf("String", "String", "String", "String", "long", "int")))
+        assertTrue(EventQueue.QueuedEvent::class.java.methods.none { it.name.contains("ampaign") })
+        val enqueues = EventQueue::class.java.methods.filter { it.name == "enqueue" }
+        assertEquals(listOf(listOf("String", "String", "String", "String", "long")),
+            enqueues.map { m -> m.parameterTypes.map { it.simpleName } })
+        val getter = EventQueue::class.java.getMethod("getTrackFunction")
+        assertEquals("kotlin.jvm.functions.Function6", getter.returnType.name)
+    }
+
     // --- Retry worker ---
 
     @Test

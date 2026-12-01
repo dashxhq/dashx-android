@@ -33,7 +33,9 @@ class NotificationProcessor {
             val actionButtonId = extras?.getString(NotificationReceiver.NOTIFICATION_ACTION_BUTTON_ID)
             val navigationAction = payload.resolveNavigationAction(actionButtonId)
 
-            DashX.trackNotificationNavigationOrPersist(context, navigationAction, payload.id)
+            // Without a navigation action the tap opens the fallback URL, whose campaign the tap carries.
+            val fallbackUrl = if (navigationAction == null) resolveClickUrl(payload, extras, actionButtonId) else null
+            DashX.trackNotificationNavigationOrPersist(context, navigationAction, payload.id, fallbackUrl)
 
             // `actionButtonId` is null when the notification body was tapped
             // (no action button pressed) — listeners get that as-is so they

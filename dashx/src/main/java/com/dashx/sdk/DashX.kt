@@ -325,6 +325,8 @@ class DashX {
         /** Configurable timeout for image downloads in notifications (ms). */
         var imageDownloadTimeoutMs: Int = 5000
 
+        internal val campaignSession = CampaignSession()
+
         /** Configurable interval between asset upload status polls (ms). */
         var pollIntervalMs: Long = 3000
 
@@ -373,6 +375,7 @@ class DashX {
             // [refreshSubscriptionDeviceInfo] synchronously, which would
             // otherwise issue an unauthenticated mutation.
             loadFromStorage()
+            campaignSession.attach(CampaignSession.preferences(context))
             createGraphqlClient()
             SystemContext.configure(context)
             configureEventQueue(context)
@@ -403,14 +406,16 @@ class DashX {
         private fun configureEventQueue(context: Context) {
             val eventQueue = EventQueue.shared()
             eventQueue.configure(context)
-            eventQueue.trackFunction = { event, dataJson, queuedUid, queuedAnonymousUid, enqueuedAt ->
+            eventQueue.setTrackFunctions { event, dataJson, queuedUid, queuedAnonymousUid, enqueuedAt, campaign ->
                 try {
                     val snapshot = account.get()
                     val jsonData = dataJson?.let {
                         Json.parseToJsonElement(it).jsonObject
                     }
-                    val systemContext = SystemContextMapper.toSystemContextInput(
-                        SystemContext.getInstance().fetchSystemContext()
+                    // A replayed event keeps the campaign it was tracked with.
+                    val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
+                        SystemContext.getInstance().fetchSystemContext(),
+                        campaign
                     )
                     val (accountUid, accountAnonymousUid) = replayIdentity(queuedUid, queuedAnonymousUid, snapshot)
                     val mutation = TrackEventMutation(
@@ -1005,6 +1010,7 @@ class DashX {
             unsubscribe()
 
             endIdentitySession()
+            campaignSession.end()
 
             account.updateAndGet {
                 it.copy(
@@ -1406,7 +1412,9 @@ class DashX {
             data: HashMap<String, String>? = hashMapOf(),
             onSuccess: (() -> Unit)? = null,
             onError: ((DashXError) -> Unit)? = null,
-            occurredAt: Long = System.currentTimeMillis()
+            occurredAt: Long = System.currentTimeMillis(),
+            // The campaign taken when the event happened; otherwise this call is the event.
+            campaignSnapshot: CampaignSnapshot? = null
         ): Job {
             if (!isConfigured()) {
                 DashXLog.e(tag, "track() called before configure(); dropping event '$event'")
@@ -1417,6 +1425,7 @@ class DashX {
             // does not change whose event this is, and the event keeps the time track() was called.
             val snapshot = account.get()
             val properties = data?.toMap()
+            val campaign = if (campaignSnapshot != null) campaignSnapshot.campaign else campaignSession.touch(occurredAt)
 
             return coroutineScope.launch {
                 val jsonData = try {
@@ -1425,8 +1434,9 @@ class DashX {
                     null.also { DashXLog.e(tag, "Dropping unserializable data for track event '$event': ${t.message}") }
                 }
                 val mutation = try {
-                    val systemContext = SystemContextMapper.toSystemContextInput(
-                        SystemContext.getInstance().fetchSystemContext()
+                    val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(
+                        SystemContext.getInstance().fetchSystemContext(),
+                        campaign
                     )
                     TrackEventMutation(
                         input = TrackEventInput(
@@ -1451,7 +1461,7 @@ class DashX {
                 executeMutation(mutation, onError = { error ->
                     val dataJsonStr = jsonData?.toString()
                     coroutineScope.launch {
-                        EventQueue.shared().enqueue(event, dataJsonStr, snapshot.uid, snapshot.anonymousUid, occurredAt)
+                        EventQueue.shared().enqueueWithCampaign(event, dataJsonStr, snapshot.uid, snapshot.anonymousUid, occurredAt, campaign)
                     }
                     onError?.invoke(error)
                 }) { result ->
@@ -1470,9 +1480,10 @@ class DashX {
             val jsonData =
                 data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
 
-            val systemContext = SystemContextMapper.toSystemContextInput(
-                SystemContext.getInstance().fetchSystemContext()
-            )
+            val fetchedContext = SystemContext.getInstance().fetchSystemContext()
+            // Read after the fetch, so a slow fetch can't make this event older than one tracked meanwhile.
+            val now = System.currentTimeMillis()
+            val systemContext = SystemContextMapper.toSystemContextInputWithCampaign(fetchedContext, campaignSession.touch(now))
 
             val snapshot = account.get()
             val mutation = TrackEventMutation(
@@ -1481,7 +1492,7 @@ class DashX {
                     accountUid = snapshot.uid?.let { Optional.Present(it) } ?: Optional.Absent,
                     accountAnonymousUid = snapshot.anonymousUid?.let { Optional.Present(it) } ?: Optional.Absent,
                     data = jsonData?.let { Optional.Present(it) } ?: Optional.Absent,
-                    timestamp = Optional.Present(trackTimestamp(System.currentTimeMillis())),
+                    timestamp = Optional.Present(trackTimestamp(now)),
                     systemContext = Optional.Present(systemContext)
                 )
             )
@@ -1512,6 +1523,8 @@ class DashX {
 
             // Taken before the background work so the launch event is not timestamped after the first screen.
             val startedAt = System.currentTimeMillis()
+            // Taken now too, as the web SDK takes an event's campaign when the event is tracked.
+            val campaign = CampaignSnapshot(campaignSession.touch(startedAt))
             coroutineScope.launch {
                 val launch = try {
                     val packageInfo = getPackageInfo(context)
@@ -1533,7 +1546,7 @@ class DashX {
                     DashXLog.e(tag, "Failed to build the app launch event: ${t.message}")
                     return@launch
                 }
-                trackJob(launch.name, launch.data, occurredAt = startedAt)
+                trackJob(launch.name, launch.data, occurredAt = startedAt, campaignSnapshot = campaign)
             }
         }
 
@@ -1546,6 +1559,45 @@ class DashX {
             val message = exception?.message
             val eventProperties = hashMapOf("exception" to (message ?: ""))
             trackEventBlocking(INTERNAL_EVENT_APP_CRASHED, eventProperties)
+        }
+
+        /**
+         * Attributes this session's events to a campaign, as the web SDK does with a landing page's
+         * utm_* parameters. From the next event on, the campaign replaces any earlier one and is sent
+         * as the event context's `campaign` until that event's session ends: 30 minutes without an
+         * event, 24 hours after it started, or [reset]. Does nothing when every value is empty.
+         */
+        fun setCampaign(
+            source: String? = null,
+            medium: String? = null,
+            name: String? = null,
+            term: String? = null,
+            content: String? = null
+        ) {
+            val campaign = DashXCampaign(
+                name = name ?: "",
+                source = source ?: "",
+                medium = medium ?: "",
+                term = term ?: "",
+                content = content ?: ""
+            )
+            if (!campaign.isEmpty()) campaignSession.set(campaign, System.currentTimeMillis())
+        }
+
+        /** Stops attributing events to the campaign set by [setCampaign] or [setCampaignFromUrl]. */
+        fun clearCampaign() {
+            campaignSession.clear()
+        }
+
+        /**
+         * Sets the campaign from [url]'s utm_source, utm_medium, utm_campaign, utm_term and
+         * utm_content query parameters, as [setCampaign] does. Returns false, keeping the current
+         * campaign, when the URL has none of them. [processDeepLink] takes up a link's campaign itself.
+         */
+        fun setCampaignFromUrl(url: String): Boolean {
+            val campaign = CampaignSession.campaignFromUrl(url) ?: return false
+            campaignSession.set(campaign, System.currentTimeMillis())
+            return true
         }
 
         /** Tracks "$screen" with `$screen_name` = [screenName] plus [properties]. */
@@ -1614,14 +1666,27 @@ class DashX {
         internal fun trackNotificationNavigationOrPersist(
             context: Context,
             action: NavigationAction?,
-            notificationId: String?
+            notificationId: String?,
+            fallbackUrl: String? = null
         ) {
             val data = notificationNavigationData(action, notificationId)
+            // The tap carries its link's campaign, also when onNotificationClicked handles the link itself.
+            val landing = when (action) {
+                is NavigationAction.DeepLink -> CampaignSession.campaignFromUrl(action.url)
+                is NavigationAction.RichLanding -> CampaignSession.campaignFromUrl(action.url)
+                null -> fallbackUrl?.let { CampaignSession.campaignFromUrl(it) }
+                else -> null
+            }
+            val now = System.currentTimeMillis()
             if (isConfigured()) {
-                track(EVENT_NOTIFICATION_NAVIGATED, data)
+                val campaign = campaignSession.touch(now, landing = landing)
+                trackJob(EVENT_NOTIFICATION_NAVIGATED, data, occurredAt = now, campaignSnapshot = CampaignSnapshot(campaign))
             } else {
                 DashXLog.d(tag, "DashX not configured; deferring notification-navigation event")
-                PendingNotificationTracker.enqueueEvent(context, EVENT_NOTIFICATION_NAVIGATED, data)
+                // The event keeps the campaign of the tap, as the web SDK's events keep theirs.
+                campaignSession.attach(CampaignSession.preferences(context))
+                val campaign = campaignSession.touch(now, landing = landing)
+                PendingNotificationTracker.enqueueEvent(context, EVENT_NOTIFICATION_NAVIGATED, data, campaign)
             }
         }
 
@@ -1674,20 +1739,45 @@ class DashX {
         /**
          * Records a `Deep Link Opened` analytics event. Call when a deep link is opened (for example from a
          * push notification tap or an App Link); notification taps are tracked automatically by the SDK when
-         * the default handling opens a URL.
+         * the default handling opens a URL. A link with utm_* parameters also sets the campaign, as
+         * [setCampaignFromUrl] does.
          */
         fun processDeepLink(uri: Uri, source: String? = null) {
-            track(EVENT_DEEP_LINK_OPENED, deepLinkData(uri, source))
+            trackDeepLink(uri, deepLinkData(uri, source))
+        }
+
+        /**
+         * Tracks `Deep Link Opened` with the link's campaign. Recording the event and taking up the
+         * link's campaign are one step, as in the web SDK, so a concurrent link can't swap campaigns.
+         */
+        private fun trackDeepLink(uri: Uri, data: HashMap<String, String>) {
+            val landing = CampaignSession.campaignFromUrl(uri.toString())
+            if (!isConfigured()) {
+                // track() drops the event, so it is no session activity; the link's campaign waits for the next event.
+                landing?.let { campaignSession.set(it, System.currentTimeMillis()) }
+                trackJob(EVENT_DEEP_LINK_OPENED, data)
+                return
+            }
+            val now = System.currentTimeMillis()
+            val campaign = campaignSession.touch(now, landing = landing)
+            trackJob(EVENT_DEEP_LINK_OPENED, data, occurredAt = now, campaignSnapshot = CampaignSnapshot(campaign))
         }
 
         /** Tracks `Deep Link Opened` when configured, else persists it. See [trackMessageOrPersist]. */
         internal fun processDeepLinkOrPersist(context: Context, uri: Uri, source: String?) {
             val data = deepLinkData(uri, source)
             if (isConfigured()) {
-                track(EVENT_DEEP_LINK_OPENED, data)
+                trackDeepLink(uri, data)
             } else {
                 DashXLog.d(tag, "DashX not configured; deferring deep-link event")
-                PendingNotificationTracker.enqueueEvent(context, EVENT_DEEP_LINK_OPENED, data)
+                // Saved now, so the campaign outlives a process that ends before configure(), and
+                // kept with the event, as the web SDK's events keep the campaign they were tracked with.
+                campaignSession.attach(CampaignSession.preferences(context))
+                val campaign = campaignSession.touch(
+                    System.currentTimeMillis(),
+                    landing = CampaignSession.campaignFromUrl(uri.toString())
+                )
+                PendingNotificationTracker.enqueueEvent(context, EVENT_DEEP_LINK_OPENED, data, campaign)
             }
         }
 
