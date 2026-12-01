@@ -85,6 +85,17 @@ private class InMemoryContext : ContextWrapper(null) {
     override fun getApplicationContext(): Context = this
 }
 
+/** Pending notification entries kept apart from the context's file, which configure()'s own flush reads. */
+private class InMemoryPendingStore : PendingNotificationTracker.PendingStore {
+    @Volatile private var entries: List<PendingNotificationTracker.Entry> = emptyList()
+
+    override fun read(): List<PendingNotificationTracker.Entry> = entries
+
+    override fun write(entries: List<PendingNotificationTracker.Entry>) {
+        this.entries = entries
+    }
+}
+
 /** Holds every callback until [runAll], as a busy main thread does. */
 private class QueuedDispatcher : CoroutineDispatcher() {
     private val tasks = ConcurrentLinkedQueue<Runnable>()
@@ -1504,7 +1515,9 @@ class ConfigureAsyncStorageTest {
         DashX.setIdentity("B", "tokB")
         releaseStorage()
 
-        PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
+        // Not the context's file: the flush configure() starts after the load could take the entry
+        // first and replay it on another thread after the assertion, bypassing the path under test.
+        PendingNotificationTracker.enqueueEvent(InMemoryPendingStore(), "Push Notification Tapped", hashMapOf("id" to "n1"))
 
         assertEquals(listOf<Pair<String?, String?>?>("A" to "anon-A"), replayedFor.toList())
     }
