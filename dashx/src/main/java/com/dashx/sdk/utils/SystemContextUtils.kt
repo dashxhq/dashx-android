@@ -3,6 +3,7 @@ package com.dashx.android.utils
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.location.Location
@@ -11,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
@@ -23,10 +25,13 @@ import com.google.android.gms.ads.identifier.AdvertisingIdClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private val displayMetricsInfo by lazy { Resources.getSystem().displayMetrics }
 
@@ -149,20 +154,74 @@ fun getDeviceId(context: Context): String {
     return Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
 }
 
-/** Empty when [getAdvertisingInfo] hasn't resolved, the user opted out, or Play Services is unavailable. */
-fun getStoredAdvertisingId(context: Context): String {
-    return getDashXSharedPreferences(context).getStringOrNull(ADVERTISING_ID) ?: ""
+internal data class AdvertisingInfoSnapshot(
+    val advertisingId: String,
+    val adTrackingEnabled: Boolean,
+    val fetched: Boolean
+)
+
+private val NO_ADVERTISING_INFO = AdvertisingInfoSnapshot(advertisingId = "", adTrackingEnabled = false, fetched = false)
+
+/**
+ * The stored advertising info, kept in memory so the system context can be read on the main thread
+ * without opening the encrypted preferences.
+ */
+private val advertisingInfoCache = AtomicReference<AdvertisingInfoSnapshot?>(null)
+private val advertisingHydrationStarted = AtomicBoolean(false)
+
+internal fun resetAdvertisingInfoCacheForTesting() {
+    advertisingInfoCache.set(null)
+    advertisingHydrationStarted.set(false)
 }
+
+/**
+ * Fills the cache from [prefs] only while it is empty, so a read that was slow to finish can never
+ * replace a newer opt-out [storeAdvertisingInfo] has published since.
+ */
+internal fun hydrateAdvertisingInfoCache(prefs: SharedPreferences): AdvertisingInfoSnapshot {
+    val stored = AdvertisingInfoSnapshot(
+        advertisingId = prefs.getStringOrNull(ADVERTISING_ID) ?: "",
+        adTrackingEnabled = prefs.getBooleanOrDefault(AD_TRACKING_ENABLED, false),
+        fetched = prefs.getBooleanOrDefault(ADVERTISING_INFO_FETCHED, false)
+    )
+    advertisingInfoCache.compareAndSet(null, stored)
+    return advertisingInfoCache.get() ?: stored
+}
+
+private fun isMainThread(): Boolean {
+    val looper = Looper.myLooper()
+    return looper != null && looper == Looper.getMainLooper()
+}
+
+private fun advertisingInfo(context: Context): AdvertisingInfoSnapshot {
+    advertisingInfoCache.get()?.let { return it }
+    getDashXSharedPreferencesIfLoaded()?.let { return hydrateAdvertisingInfoCache(it) }
+    if (!isMainThread()) return hydrateAdvertisingInfoCache(getDashXSharedPreferences(context))
+
+    // Opening the preferences goes through the Android Keystore; the main thread takes the defaults
+    // and the stored values are read behind it.
+    if (advertisingHydrationStarted.compareAndSet(false, true)) {
+        val appContext = context.applicationContext ?: context
+        DashX.storageScope.launch {
+            try {
+                hydrateAdvertisingInfoCache(getDashXSharedPreferences(appContext))
+            } catch (e: Exception) {
+                advertisingHydrationStarted.set(false)
+                DashXLog.e(logText = "Failed to read the stored advertising info: ${e.message}")
+            }
+        }
+    }
+    return NO_ADVERTISING_INFO
+}
+
+/** Empty when [getAdvertisingInfo] hasn't resolved, the user opted out, or Play Services is unavailable. */
+fun getStoredAdvertisingId(context: Context): String = advertisingInfo(context).advertisingId
 
 /** Defaults to `false` — treat unknown as opt-out, matching SystemContext. */
-fun isAdTrackingEnabled(context: Context): Boolean {
-    return getDashXSharedPreferences(context).getBooleanOrDefault(AD_TRACKING_ENABLED, false)
-}
+fun isAdTrackingEnabled(context: Context): Boolean = advertisingInfo(context).adTrackingEnabled
 
 /** `true` once [getAdvertisingInfo] has resolved (success or failure). */
-fun hasAdvertisingInfoBeenFetched(context: Context): Boolean {
-    return getDashXSharedPreferences(context).getBooleanOrDefault(ADVERTISING_INFO_FETCHED, false)
-}
+fun hasAdvertisingInfoBeenFetched(context: Context): Boolean = advertisingInfo(context).fetched
 
 fun getDeviceManufacturer(): String {
     return Build.MANUFACTURER
@@ -198,7 +257,7 @@ fun getAdvertisingInfo(context: Context?) {
     }
 }
 
-private fun storeAdvertisingInfo(context: Context?) {
+private suspend fun storeAdvertisingInfo(context: Context?) {
     var adInfo: AdvertisingIdClient.Info? = null
     try {
         adInfo = context?.let { AdvertisingIdClient.getAdvertisingIdInfo(it) }
@@ -209,24 +268,31 @@ private fun storeAdvertisingInfo(context: Context?) {
         e.printStackTrace()
     }
     context?.let {
-        val prefs = getDashXSharedPreferences(it)
-        val previousAdvertisingId = prefs.getStringOrNull(ADVERTISING_ID) ?: ""
-        val previousAdTrackingEnabled = prefs.getBooleanOrDefault(AD_TRACKING_ENABLED, false)
-        val newAdvertisingId = adInfo?.id ?: ""
-        val newAdTrackingEnabled = !(adInfo?.isLimitAdTrackingEnabled ?: true)
-        prefs.edit().apply {
-            putString(ADVERTISING_ID, newAdvertisingId)
-            putBoolean(AD_TRACKING_ENABLED, newAdTrackingEnabled)
-            putBoolean(ADVERTISING_INFO_FETCHED, true)
-            // Invalidate the ad-info version when the ID or consent
-            // changes — otherwise the next refresh short-circuits on
-            // the version match and the new state is stranded.
-            if (newAdvertisingId != previousAdvertisingId ||
-                newAdTrackingEnabled != previousAdTrackingEnabled
-            ) {
-                remove(SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION)
-            }
-        }.apply()
+        // On the storage lane, so concurrent refreshes write and publish in one order and the
+        // cache always ends on the latest consent.
+        withContext(DashX.storageDispatcher) {
+            val prefs = getDashXSharedPreferences(it)
+            val previousAdvertisingId = prefs.getStringOrNull(ADVERTISING_ID) ?: ""
+            val previousAdTrackingEnabled = prefs.getBooleanOrDefault(AD_TRACKING_ENABLED, false)
+            val newAdvertisingId = adInfo?.id ?: ""
+            val newAdTrackingEnabled = !(adInfo?.isLimitAdTrackingEnabled ?: true)
+            prefs.edit().apply {
+                putString(ADVERTISING_ID, newAdvertisingId)
+                putBoolean(AD_TRACKING_ENABLED, newAdTrackingEnabled)
+                putBoolean(ADVERTISING_INFO_FETCHED, true)
+                // Invalidate the ad-info version when the ID or consent
+                // changes — otherwise the next refresh short-circuits on
+                // the version match and the new state is stranded.
+                if (newAdvertisingId != previousAdvertisingId ||
+                    newAdTrackingEnabled != previousAdTrackingEnabled
+                ) {
+                    remove(SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION)
+                }
+            }.apply()
+            advertisingInfoCache.set(
+                AdvertisingInfoSnapshot(newAdvertisingId, newAdTrackingEnabled, fetched = true)
+            )
+        }
     }
     DashX.refreshSubscriptionDeviceInfo()
 }

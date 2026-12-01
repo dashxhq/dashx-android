@@ -34,13 +34,18 @@ internal class AuthRetryInterceptor(
     private val sessionGeneration: () -> Long = { DashX.currentSessionGeneration() },
     private val currentToken: () -> String? = { DashX.getIdentityToken() },
     /** Clears the rejected token when nothing can refresh it and it is still the one held. */
-    private val dropExpiredToken: (rejected: String?) -> Boolean = { DashX.dropUnrefreshableIdentityToken(it) }
+    private val dropExpiredToken: (rejected: String?) -> Boolean = { DashX.dropUnrefreshableIdentityToken(it) },
+    /** Completes once configure() has loaded the stored identity. */
+    private val awaitStorageReady: suspend () -> Unit = { DashX.awaitStorageReady() }
 ) : ApolloInterceptor {
 
     override fun <D : Operation.Data> intercept(
         request: ApolloRequest<D>,
         chain: ApolloInterceptorChain
     ): Flow<ApolloResponse<D>> = flow {
+        // Before the snapshot below: a request made while storage is loading must be sent, and
+        // judged, with the stored token, or an expired one would never be dropped.
+        awaitStorageReady()
         val generationAtStart = sessionGeneration()
         val tokenAtStart = currentToken()
         val first = chain.proceed(request).first()

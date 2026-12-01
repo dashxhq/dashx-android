@@ -1,0 +1,1604 @@
+package com.dashx.android
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import com.apollographql.apollo.api.ApolloResponse
+import com.apollographql.apollo.api.http.HttpMethod
+import com.apollographql.apollo.api.http.HttpRequest
+import com.apollographql.apollo.exception.ApolloNetworkException
+import com.dashx.android.chat.ChatCoordinator
+import com.dashx.android.chat.ChatSessionKey
+import com.dashx.android.chat.ConversationState
+import com.dashx.android.chat.DashXSubscriptionEnd
+import com.dashx.android.chat.ConversationStateListener
+import com.dashx.android.chat.summarizeInAppChatUnread
+import com.dashx.android.chat.summarizeInAppChatUnreadJob
+import com.dashx.android.graphql.generated.SubscribeContactMutation
+import com.dashx.android.graphql.generated.SummarizeInAppChatUnreadQuery
+import com.dashx.android.graphql.generated.UnsubscribeContactMutation
+import com.dashx.android.push.DashXPush
+import com.dashx.android.realtime.ConnectionState
+import com.dashx.android.utils.PermissionUtils
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_ACCOUNT_UID
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_DEVICE_TOKEN
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_IDENTITY_TOKEN
+import com.dashx.android.utils.SystemContextConstants.ADVERTISING_ID
+import com.dashx.android.utils.SystemContextConstants.ADVERTISING_INFO_FETCHED
+import com.dashx.android.utils.SystemContextConstants.AD_TRACKING_ENABLED
+import com.dashx.android.utils.hydrateAdvertisingInfoCache
+import com.dashx.android.utils.resetDashXSharedPreferencesForTesting
+import com.dashx.android.utils.sharedPreferencesOpener
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+
+private const val PERMISSION_PREFS = "com.dashx.android.permissions"
+private const val PERMISSIONS_MIGRATED = "_migrated_from_encrypted_prefs"
+private const val CAMPAIGN_PREFS = "com.dashx.android.campaign_session"
+private const val EVENT_QUEUE_PREFS = "com.dashx.android.event_queue"
+
+/** A context whose preference files are in memory; the JVM's stubbed Android returns nothing else. */
+private class InMemoryContext : ContextWrapper(null) {
+    val files = ConcurrentHashMap<String, InMemorySharedPreferences>()
+
+    /** A file named here is not handed out until its latch opens, as a slow disk would hold it. */
+    val fileGates = ConcurrentHashMap<String, CountDownLatch>()
+
+    fun file(name: String): InMemorySharedPreferences = files.getOrPut(name) { InMemorySharedPreferences() }
+
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+        fileGates[name!!]?.await()
+        return file(name)
+    }
+    override fun getApplicationContext(): Context = this
+}
+
+/** Holds every callback until [runAll], as a busy main thread does. */
+private class QueuedDispatcher : CoroutineDispatcher() {
+    private val tasks = ConcurrentLinkedQueue<Runnable>()
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        tasks.add(block)
+    }
+
+    fun runAll() {
+        while (true) (tasks.poll() ?: return).run()
+    }
+}
+
+/** Accepts one request and never answers it; [disconnected] opens when the client gives the connection up. */
+private class UnansweringServer : AutoCloseable {
+    private val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+    val connected = CountDownLatch(1)
+    val disconnected = CountDownLatch(1)
+    val url: String get() = "http://127.0.0.1:${server.localPort}/graphql"
+
+    init {
+        thread(isDaemon = true) {
+            try {
+                server.accept().use { socket ->
+                    connected.countDown()
+                    val buffer = ByteArray(1024)
+                    try {
+                        while (socket.getInputStream().read(buffer) != -1) Unit
+                    } catch (_: IOException) {
+                    }
+                    disconnected.countDown()
+                }
+            } catch (_: IOException) {
+            }
+        }
+    }
+
+    override fun close() = server.close()
+}
+
+/**
+ * configure() with the encrypted preferences held back, as a slow Android Keystore holds them: what
+ * the SDK does before they open, and what it settles on once they have.
+ */
+class ConfigureAsyncStorageTest {
+
+    private lateinit var context: InMemoryContext
+    private lateinit var identityPrefs: InMemorySharedPreferences
+    private lateinit var storageGate: CountDownLatch
+    private val openerThread = AtomicReference<Thread?>(null)
+
+    @Before
+    fun isolate() {
+        DashX.setCallbackDispatcher(Dispatchers.Unconfined)
+        DashX.shutdown()
+        resetDashXSharedPreferencesForTesting()
+        // A real switch and logout, so a provider or token load left by another test is dropped.
+        DashX.setIdentity("isolation", "isolation-token")
+        DashX.setIdentity(null, null)
+        drainStorageLane()
+        DashX.account.updateAndGet { it.copy(anonymousUid = null) }
+        // Otherwise a session another test touched would be saved over the one a test stores.
+        DashX.campaignSession.end()
+
+        context = InMemoryContext()
+        identityPrefs = InMemorySharedPreferences()
+        storageGate = CountDownLatch(1)
+        openerThread.set(null)
+        // An advertising-info refresh an earlier test started is not stopped by shutdown(), and
+        // may open the preferences at any moment: they are reset and this test's opener installed
+        // in one step, so it cannot cache the earlier test's file in between.
+        resetDashXSharedPreferencesForTesting {
+            openerThread.set(Thread.currentThread())
+            storageGate.await()
+            identityPrefs
+        }
+    }
+
+    @After
+    fun cleanup() {
+        DashX.setCallbackDispatcher(Dispatchers.Unconfined)
+        DashX.resetPushSubscriptionCallsForTesting()
+        PendingNotificationTracker.resetSeamsForTesting()
+        context.fileGates.values.forEach { it.countDown() }
+        storageGate.countDown()
+        DashX.shutdown()
+        DashX.setIdentity("isolation", "isolation-token")
+        DashX.setIdentity(null, null)
+        drainStorageLane()
+        resetDashXSharedPreferencesForTesting()
+        // shutdown() stopped the shared queue; the next test class gets a fresh one.
+        EventQueue.resetForTesting()
+    }
+
+    private fun configure(baseURI: String = "http://127.0.0.1:9/graphql") {
+        DashX.configure(context, "public-key", baseURI = baseURI, callbackDispatcher = Dispatchers.Unconfined)
+    }
+
+    private val subscribes = CopyOnWriteArrayList<SubscribeContactMutation>()
+    private val unsubscribes = CopyOnWriteArrayList<UnsubscribeContactMutation>()
+
+    /** Firebase and a backend that accept everything, recording what the SDK sends. */
+    private fun acceptPushSubscriptions(
+        deleteFirebaseToken: suspend () -> String? = { null },
+        beforeSubscribeIsAnswered: suspend () -> Unit = {},
+        /** Tokens the backend finds a subscribed contact for; for any other it answers `success: false`. */
+        knownTokens: Set<String> = emptySet(),
+        /** The token Firebase hands out when asked. */
+        firebaseToken: () -> String? = { null },
+        /** Replaces how Firebase answers a token request, as when it answers late. */
+        onFirebaseTokenRequested: ((onToken: (String) -> Unit) -> Unit)? = null
+    ) {
+        DashX.pushSubscriptionCalls = DashX.Companion.PushSubscriptionCalls(
+            isFirebaseAvailable = { true },
+            deleteFirebaseToken = deleteFirebaseToken,
+            requestFirebaseToken = onFirebaseTokenRequested ?: { onToken ->
+                val token = firebaseToken()
+                if (token != null) onToken(token)
+            },
+            subscribe = { mutation ->
+                subscribes.add(mutation)
+                beforeSubscribeIsAnswered()
+                ApolloResponse.Builder(mutation, UUID.randomUUID()).build()
+            },
+            unsubscribe = { mutation ->
+                unsubscribes.add(mutation)
+                val found = mutation.input.value in knownTokens
+                ApolloResponse.Builder(mutation, UUID.randomUUID())
+                    .data(UnsubscribeContactMutation.Data(UnsubscribeContactMutation.UnsubscribeContact(success = found)))
+                    .build()
+            }
+        )
+    }
+
+    /**
+     * A subscription already in step with this SDK version. Without the two markers the SDK sends
+     * the token again once the advertising info arrives, and that subscribe would be in flight,
+     * at a moment the test does not choose, during the unsubscribes under test.
+     */
+    private fun storeDeviceToken(token: String) {
+        identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] = token
+        identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION] = BuildConfig.VERSION_NAME
+        identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION] = BuildConfig.VERSION_NAME
+    }
+
+    /** Keeps the storage lane busy, so what a test calls next is all queued before any of it runs. */
+    private fun holdStorageLane(): CountDownLatch {
+        val held = CountDownLatch(1)
+        DashX.storageScope.launch { held.await() }
+        return held
+    }
+
+    // A recorded token is sent once more when the advertising info arrives after it, so the tests
+    // below look at which tokens were subscribed, not at how many requests carried them.
+
+    /** Waits out a subscribe that would have been sent, for a test that expects none. */
+    private fun settleSubscribes() {
+        drainStorageLane()
+        Thread.sleep(150)
+    }
+
+    private fun store(uid: String?, anonymousUid: String?, token: String?) {
+        uid?.let { identityPrefs.values[SHARED_PREFERENCES_KEY_ACCOUNT_UID] = it }
+        anonymousUid?.let { identityPrefs.values[SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID] = it }
+        token?.let { identityPrefs.values[SHARED_PREFERENCES_KEY_IDENTITY_TOKEN] = it }
+    }
+
+    private fun storedUid() = identityPrefs.values[SHARED_PREFERENCES_KEY_ACCOUNT_UID]
+    private fun storedAnonymousUid() = identityPrefs.values[SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID]
+    private fun storedToken() = identityPrefs.values[SHARED_PREFERENCES_KEY_IDENTITY_TOKEN]
+
+    private fun drainStorageLane() = runBlocking {
+        withTimeout(5000) { withContext(DashX.storageDispatcher) {} }
+    }
+
+    /** Lets the preferences open and waits until the load and every save queued behind it are done. */
+    private fun releaseStorage() {
+        storageGate.countDown()
+        runBlocking { withTimeout(5000) { DashX.awaitStorageReady() } }
+        drainStorageLane()
+    }
+
+    private fun awaitUntil(what: String, timeoutMs: Long = 5000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        fail("Timed out waiting for: $what")
+    }
+
+    private fun provider(token: String?, calls: AtomicInteger) = DashXTokenProvider { _, callback ->
+        calls.incrementAndGet()
+        if (token != null) callback.onToken(token) else callback.onUnavailable(null)
+    }
+
+    // ---- configure() ----
+
+    @Test
+    fun configure_returnsWhileThePreferencesAreStillOpening() {
+        store("u1", "anon-1", "tok-1")
+
+        configure()
+
+        assertTrue(DashX.isConfigured())
+        assertFalse("storage is still opening", DashX.isStorageReady())
+        assertNull("the stored token is not known yet", DashX.getIdentityToken())
+
+        releaseStorage()
+
+        assertNotEquals("the preferences open off the caller's thread", Thread.currentThread(), openerThread.get())
+        val account = DashX.account.get()
+        assertEquals("u1", account.uid)
+        assertEquals("anon-1", account.anonymousUid)
+        assertEquals("tok-1", account.identityToken)
+        assertTrue(account.storageResolved)
+    }
+
+    @Test
+    fun entryPoints_returnWhileThePreferencesAreStillOpening() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        val startedAt = System.currentTimeMillis()
+        DashX.setIdentity("A", null)
+        DashX.setIdentityTokenProvider("A", provider("fresh", AtomicInteger()))
+        DashX.subscribe("fcm-token")
+        DashX.unsubscribe()
+        DashX.trackAppStarted()
+        DashX.fetchStoredPreferences(onSuccess = {}, onError = {})
+        DashX.setCampaign(source = "newsletter")
+        DashX.reset()
+        val elapsed = System.currentTimeMillis() - startedAt
+
+        assertFalse("none of them waited for storage", DashX.isStorageReady())
+        assertTrue("took ${elapsed}ms", elapsed < 2000)
+    }
+
+    @Test
+    fun aMissingAnonymousUid_isGeneratedAndSaved() {
+        configure()
+        releaseStorage()
+
+        val anonymousUid = DashX.account.get().anonymousUid
+        assertFalse(anonymousUid.isNullOrEmpty())
+        assertEquals(anonymousUid, storedAnonymousUid())
+    }
+
+    @Test
+    fun whenThePreferencesCannotBeOpened_theSdkRunsAnonymousAndStillAsksTheProvider() {
+        sharedPreferencesOpener = {
+            storageGate.await()
+            throw IllegalStateException("keystore unavailable")
+        }
+        val calls = AtomicInteger()
+        configure()
+        DashX.setIdentityTokenProvider("A", provider("fresh", calls))
+
+        storageGate.countDown()
+        runBlocking { withTimeout(5000) { DashX.awaitStorageReady() } }
+
+        assertFalse(DashX.account.get().anonymousUid.isNullOrEmpty())
+        awaitUntil("the provider's token") { DashX.getIdentityToken() == "fresh" }
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun whenThePreferencesCannotBeOpened_earlierCallsKeepTheAccountTheyWereMadeUnder() {
+        sharedPreferencesOpener = {
+            storageGate.await()
+            throw IllegalStateException("keystore unavailable")
+        }
+        configure()
+        val session = DashX.currentStorageSession()
+        val beforeSignIn = DashX.account.get()
+
+        DashX.setIdentity("B", "tokB")
+        val beforeReset = DashX.account.get()
+        DashX.reset()
+        val loaded = runBlocking {
+            storageGate.countDown()
+            withTimeout(5000) { session.ready.await() }
+        }
+
+        val (uid, anonymousUid) = DashX.resolveCallIdentity(session, beforeSignIn, loaded)
+        assertNull("not the user who signed in afterwards", uid)
+        assertFalse(anonymousUid.isNullOrEmpty())
+        assertNotEquals("not the anonymous uid reset() rotated to", DashX.account.get().anonymousUid, anonymousUid)
+        assertEquals("B" to anonymousUid, DashX.resolveCallIdentity(session, beforeReset, loaded))
+    }
+
+    @Test
+    fun aSecondConfigure_keepsAResolvedSession() {
+        store("u1", "anon-1", "tok-1")
+        configure()
+        releaseStorage()
+
+        configure()
+
+        assertTrue(DashX.isStorageReady())
+        assertTrue(DashX.account.get().storageResolved)
+        assertEquals("tok-1", DashX.getIdentityToken())
+    }
+
+    @Test
+    fun aSecondConfigure_duringTheLoad_keepsTheProviderRegisteredMeanwhile() {
+        val calls = AtomicInteger()
+        configure()
+        DashX.setIdentityTokenProvider("A", provider("fresh", calls))
+
+        configure()
+        releaseStorage()
+
+        awaitUntil("the provider's token") { DashX.getIdentityToken() == "fresh" }
+        assertEquals(1, calls.get())
+    }
+
+    // ---- setIdentity() while storage is loading ----
+
+    @Test
+    fun namingTheStoredUidWithoutAToken_keepsItsStoredToken() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.setIdentity("A", null)
+        releaseStorage()
+
+        assertEquals("tokenA", DashX.getIdentityToken())
+        assertEquals("A", storedUid())
+        assertEquals("tokenA", storedToken())
+    }
+
+    @Test
+    fun namingAnotherUidWithoutAToken_dropsTheStoredToken() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.setIdentity("B", null)
+        releaseStorage()
+
+        assertEquals("B", DashX.account.get().uid)
+        assertNull(DashX.getIdentityToken())
+        assertEquals("B", storedUid())
+        assertNull(storedToken())
+        assertEquals("anon-A", storedAnonymousUid())
+    }
+
+    @Test
+    fun anExplicitTokenAfterNamingTheUid_isTheOneSaved() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.setIdentity("A", null)
+        DashX.setIdentity("A", "newTok")
+        releaseStorage()
+
+        assertEquals("newTok", DashX.getIdentityToken())
+        assertEquals("newTok", storedToken())
+    }
+
+    @Test
+    fun switchingUidDuringTheLoad_doesNotRestoreTheSecondUidsStoredToken() {
+        store("B", "anon-B", "tokB")
+        configure()
+
+        DashX.setIdentity("A", null)
+        DashX.setIdentity("B", null)
+        releaseStorage()
+
+        assertEquals("B", DashX.account.get().uid)
+        assertNull(DashX.getIdentityToken())
+    }
+
+    @Test
+    fun aLogoutDuringTheLoad_clearsTheStoredIdentity() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.setIdentity(null, null)
+        releaseStorage()
+
+        assertNull(DashX.account.get().uid)
+        assertNull(DashX.getIdentityToken())
+        assertNull(storedUid())
+        assertNull(storedToken())
+    }
+
+    @Test
+    fun aLogoutDuringTheLoad_leavesTheSessionGenerationAlone() {
+        configure()
+        val generation = DashX.currentSessionGeneration()
+
+        DashX.setIdentity(null, null)
+        releaseStorage()
+
+        assertEquals(generation, DashX.currentSessionGeneration())
+    }
+
+    @Test
+    fun resetDuringTheLoad_isNotUndoneByNamingTheStoredUid() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.reset()
+        DashX.setIdentity("A", null)
+        releaseStorage()
+
+        assertNull(DashX.getIdentityToken())
+        assertNull(storedToken())
+        assertNotEquals("anon-A", DashX.account.get().anonymousUid)
+        assertEquals(DashX.account.get().anonymousUid, storedAnonymousUid())
+    }
+
+    @Test
+    fun anIdentitySetDuringTheLoad_keepsTheStoredAnonymousUid() {
+        store("old", "anon-old", "old-tok")
+        configure()
+
+        DashX.setIdentity("new", "new-tok")
+        releaseStorage()
+
+        val account = DashX.account.get()
+        assertEquals("new", account.uid)
+        assertEquals("anon-old", account.anonymousUid)
+        assertEquals("new-tok", account.identityToken)
+        assertEquals("new", storedUid())
+        assertEquals("anon-old", storedAnonymousUid())
+        assertEquals("new-tok", storedToken())
+    }
+
+    // ---- setIdentityTokenProvider() while storage is loading ----
+
+    @Test
+    fun aProviderForTheStoredUid_usesTheStoredTokenWithoutBeingAsked() {
+        store("A", "anon-A", "tokenA")
+        val calls = AtomicInteger()
+        configure()
+
+        DashX.setIdentityTokenProvider("A", provider(null, calls))
+        assertEquals(ConnectionState.Connecting, DashX.connectionState.value)
+        releaseStorage()
+
+        assertEquals("tokenA", DashX.getIdentityToken())
+        assertEquals("tokenA", storedToken())
+        assertEquals(0, calls.get())
+        assertEquals(ConnectionState.Idle, DashX.connectionState.value)
+    }
+
+    @Test
+    fun aProviderForAnotherUid_isAskedOnceStorageHasLoaded() {
+        store("B", "anon-B", "tokB")
+        val calls = AtomicInteger()
+        configure()
+
+        DashX.setIdentityTokenProvider("A", provider("fresh", calls))
+        assertEquals("not asked while storage is loading", 0, calls.get())
+        releaseStorage()
+
+        awaitUntil("the provider's token") { DashX.getIdentityToken() == "fresh" }
+        assertEquals(1, calls.get())
+        assertEquals("A", DashX.account.get().uid)
+    }
+
+    @Test
+    fun aProviderAfterAnExplicitToken_isNotAsked() {
+        val calls = AtomicInteger()
+        configure()
+
+        DashX.setIdentity("A", "explicit")
+        DashX.setIdentityTokenProvider("A", provider("fresh", calls))
+        releaseStorage()
+
+        assertEquals("explicit", DashX.getIdentityToken())
+        assertEquals(0, calls.get())
+    }
+
+    // ---- shutdown() and configure() around a load ----
+
+    @Test
+    fun aLoadFromBeforeShutdown_doesNotPublish() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.shutdown()
+        storageGate.countDown()
+        drainStorageLane()
+
+        assertNull(DashX.account.get().uid)
+        assertNull(DashX.getIdentityToken())
+    }
+
+    @Test
+    fun anIdentitySetBeforeShutdown_isWhatTheNextConfigureLoads() {
+        store("A", "anon-A", "tokenA")
+        configure()
+
+        DashX.setIdentity("B", "tokB")
+        DashX.shutdown()
+        configure()
+        releaseStorage()
+
+        val account = DashX.account.get()
+        assertEquals("B", account.uid)
+        assertEquals("tokB", account.identityToken)
+        assertEquals("anon-A", account.anonymousUid)
+        assertEquals("B", storedUid())
+        assertEquals("tokB", storedToken())
+    }
+
+    // ---- the identity an operation was called under ----
+
+    @Test
+    fun aCallBeforeAnyIdentityWasSet_belongsToTheStoredIdentity() {
+        store("A", "anon-A", "tokenA")
+        configure()
+        val session = DashX.currentStorageSession()
+        val callSnapshot = DashX.account.get()
+
+        DashX.setIdentity("B", "tokB")
+        val loaded = runBlocking {
+            storageGate.countDown()
+            withTimeout(5000) { session.ready.await() }
+        }
+
+        assertEquals("A" to "anon-A", DashX.resolveCallIdentity(session, callSnapshot, loaded))
+    }
+
+    @Test
+    fun aCallAfterAnIdentityWasSet_belongsToThatIdentity() {
+        store("A", "anon-A", "tokenA")
+        configure()
+        val session = DashX.currentStorageSession()
+
+        DashX.setIdentity("B", "tokB")
+        val callSnapshot = DashX.account.get()
+        val loaded = runBlocking {
+            storageGate.countDown()
+            withTimeout(5000) { session.ready.await() }
+        }
+
+        assertEquals("B" to "anon-A", DashX.resolveCallIdentity(session, callSnapshot, loaded))
+    }
+
+    @Test
+    fun aCallBeforeReset_keepsTheAnonymousUidFromBeforeIt() {
+        configure()
+        val session = DashX.currentStorageSession()
+        val callSnapshot = DashX.account.get()
+
+        DashX.reset()
+        val loaded = runBlocking {
+            storageGate.countDown()
+            withTimeout(5000) { session.ready.await() }
+        }
+
+        val (uid, anonymousUid) = DashX.resolveCallIdentity(session, callSnapshot, loaded)
+        assertNull(uid)
+        assertFalse(anonymousUid.isNullOrEmpty())
+        assertNotEquals(DashX.account.get().anonymousUid, anonymousUid)
+    }
+
+    @Test
+    fun storedPreferences_requestedDuringTheLoad_reportNotIdentifiedOnceNothingIsFound() {
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.fetchStoredPreferences(onSuccess = {}, onError = { error.set(it) })
+        assertNull("waits for storage", error.get())
+        releaseStorage()
+
+        awaitUntil("the error") { error.get() != null }
+        assertTrue(error.get() is DashXError.NotIdentified)
+    }
+
+    // ---- the campaign session ----
+
+    @Test
+    fun theStoredCampaign_isAttachedBeforeConfigureReturns() {
+        val now = System.currentTimeMillis()
+        context.file(CAMPAIGN_PREFS).values.apply {
+            put("com.dashx.android.default.session.started_at", now - 1000)
+            put("com.dashx.android.default.session.last_activity_at", now - 1000)
+            put("com.dashx.android.default.session.campaign_source", "newsletter")
+        }
+
+        configure()
+
+        assertFalse(DashX.isStorageReady())
+        assertEquals("newsletter", DashX.campaignSession.touch(now)?.source)
+    }
+
+    // ---- raw chat operations ----
+
+    @Test
+    fun aChatOperation_calledForTheStoredUser_doesNotRunAsTheUserSignedInSince() {
+        store("A", "anon-A", "tokenA")
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { error.set(it) })
+        DashX.setIdentity("B", "tokB")
+        assertNull("waits for storage", error.get())
+        releaseStorage()
+
+        awaitUntil("the error") { error.get() != null }
+        assertTrue(error.get() is DashXError.SessionEnded)
+    }
+
+    @Test
+    fun aChatOperation_calledBeforeAnyone_isNotIdentifiedEvenIfSomeoneSignsInSince() {
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { error.set(it) })
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        awaitUntil("the error") { error.get() != null }
+        assertTrue(error.get() is DashXError.NotIdentified)
+    }
+
+    @Test
+    fun aChatOperation_calledDuringTheLoad_runsWithTheStoredToken() {
+        store("A", "anon-A", "tokenA")
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { error.set(it) })
+        releaseStorage()
+
+        // No server is listening: the request itself fails, which shows it was started.
+        awaitUntil("the request's failure", timeoutMs = 20_000) { error.get() != null }
+        assertFalse(error.get() is DashXError.NotIdentified)
+        assertFalse(error.get() is DashXError.SessionEnded)
+    }
+
+    @Test
+    fun aChatOperation_calledAfterALogoutDuringTheLoad_isNotIdentified_andNeverRunsAsWhoeverSignsInNext() {
+        store("A", "anon-A", "tokenA")
+        val errors = CopyOnWriteArrayList<DashXError>()
+        configure()
+
+        DashX.setIdentity(null, null)
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { errors.add(it) })
+        assertTrue("answered without waiting for storage", errors.singleOrNull() is DashXError.NotIdentified)
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        Thread.sleep(150)
+        assertEquals(1, errors.size)
+    }
+
+    @Test
+    fun aChatOperation_calledBeforeALogoutDuringTheLoad_endsEvenIfTheSameUserSignsInAgain() {
+        store("A", "anon-A", "tokenA")
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { error.set(it) })
+        DashX.setIdentity(null, null)
+        DashX.setIdentity("A", "newTok")
+        releaseStorage()
+
+        awaitUntil("the error") { error.get() != null }
+        assertTrue(error.get() is DashXError.SessionEnded)
+    }
+
+    // ---- conversation leases ----
+
+    @Test
+    fun aLeaseOpenedForTheStoredUser_endsWhenAnotherUserHasSignedIn_whileTheirLeaseStays() {
+        store("A", "anon-A", "tokenA")
+        val key = ChatSessionKey("identity", "conversation")
+        val ended = AtomicReference<DashXSubscriptionEnd?>(null)
+        configure()
+
+        val storedUsersLease = ChatCoordinator.open(key)
+        storedUsersLease.setOnTerminated { ended.set(it) }
+        DashX.setIdentity("B", "tokB")
+        val newUsersLease = ChatCoordinator.open(key)
+        releaseStorage()
+
+        val state = storedUsersLease.state.value
+        assertTrue(state is ConversationState.Error && state.cause is DashXError.SessionEnded)
+        assertEquals(DashXSubscriptionEnd.SessionEnded, ended.get())
+        assertFalse(newUsersLease.state.value is ConversationState.Error)
+    }
+
+    @Test
+    fun leasesOpenedForTheStoredUser_stayWhenThatUserIsNamed() {
+        store("A", "anon-A", "tokenA")
+        val key = ChatSessionKey("identity", "conversation")
+        configure()
+
+        val before = ChatCoordinator.open(key)
+        DashX.setIdentity("A", null)
+        val after = ChatCoordinator.open(key)
+        releaseStorage()
+
+        assertFalse(before.state.value is ConversationState.Error)
+        assertFalse(after.state.value is ConversationState.Error)
+    }
+
+    @Test
+    fun aWaitingLease_onAnAnonymousAccount_survivesALogoutDuringTheLoad() {
+        val ended = AtomicReference<DashXSubscriptionEnd?>(null)
+        configure()
+
+        val lease = ChatCoordinator.open(ChatSessionKey("identity", "conversation"))
+        lease.setOnTerminated { ended.set(it) }
+        DashX.setIdentity(null, null)
+        releaseStorage()
+
+        assertFalse(lease.state.value is ConversationState.Error)
+        assertNull(ended.get())
+    }
+
+    @Test
+    fun aLeaseOpenedForTheStoredUser_endsAfterALogoutDuringTheLoad_evenIfThatUserSignsInAgain() {
+        store("A", "anon-A", "tokenA")
+        val key = ChatSessionKey("identity", "conversation")
+        configure()
+
+        val beforeLogout = ChatCoordinator.open(key)
+        DashX.setIdentity(null, null)
+        assertFalse("ends once the stored account is known", beforeLogout.state.value is ConversationState.Error)
+        DashX.setIdentity("A", "newTok")
+        val afterSignIn = ChatCoordinator.open(key)
+        releaseStorage()
+
+        val state = beforeLogout.state.value
+        assertTrue(state is ConversationState.Error && state.cause is DashXError.SessionEnded)
+        assertFalse(afterSignIn.state.value is ConversationState.Error)
+    }
+
+    // ---- permission flags ----
+
+    @Test
+    fun permissionFlags_areCopiedToTheirOwnFile_withoutTheSdksOwnKeys() {
+        val encrypted = InMemorySharedPreferences(
+            mutableMapOf(
+                "android.permission.POST_NOTIFICATIONS" to true,
+                "com.example.permission.CUSTOM" to true,
+                "com.dashx.android.default.some_flag" to true,
+                AD_TRACKING_ENABLED to true,
+                ADVERTISING_INFO_FETCHED to true
+            )
+        )
+
+        PermissionUtils.migratePermissionFlagsFrom(context, encrypted, canMarkMigrated = true)
+
+        val flags = context.file(PERMISSION_PREFS).values
+        assertEquals(true, flags["android.permission.POST_NOTIFICATIONS"])
+        assertEquals(true, flags["com.example.permission.CUSTOM"])
+        assertEquals(true, flags[PERMISSIONS_MIGRATED])
+        assertEquals(3, flags.size)
+    }
+
+    @Test
+    fun permissionFlags_areCopiedAgain_whenTheEncryptedFileCouldNotBeOpened() {
+        PermissionUtils.migratePermissionFlagsFrom(context, InMemorySharedPreferences(), canMarkMigrated = false)
+        assertNull(context.file(PERMISSION_PREFS).values[PERMISSIONS_MIGRATED])
+
+        val encrypted = InMemorySharedPreferences(mutableMapOf("android.permission.CAMERA" to true))
+        PermissionUtils.migratePermissionFlagsFrom(context, encrypted, canMarkMigrated = true)
+
+        val flags = context.file(PERMISSION_PREFS).values
+        assertEquals(true, flags["android.permission.CAMERA"])
+        assertEquals(true, flags[PERMISSIONS_MIGRATED])
+    }
+
+    @Test
+    fun permissionFlags_stayPending_whenTheEncryptedFileCannotBeRead() {
+        val unreadable = object : SharedPreferences by InMemorySharedPreferences() {
+            override fun getAll(): MutableMap<String, *> = throw SecurityException("Could not decrypt value")
+        }
+
+        PermissionUtils.migratePermissionFlagsFrom(context, unreadable, canMarkMigrated = true)
+
+        assertNull(context.file(PERMISSION_PREFS).values[PERMISSIONS_MIGRATED])
+    }
+
+    @Test
+    fun permissionFlags_areMigratedByConfigure() {
+        identityPrefs.values["android.permission.POST_NOTIFICATIONS"] = true
+        configure()
+        releaseStorage()
+
+        val flags = context.file(PERMISSION_PREFS).values
+        assertEquals(true, flags["android.permission.POST_NOTIFICATIONS"])
+        assertEquals(true, flags[PERMISSIONS_MIGRATED])
+    }
+
+    // ---- advertising info ----
+
+    @Test
+    fun aLateReadOfTheStoredAdvertisingInfo_doesNotReplaceWhatIsAlreadyCached() {
+        val optedOut = InMemorySharedPreferences(
+            mutableMapOf(ADVERTISING_ID to "", AD_TRACKING_ENABLED to false, ADVERTISING_INFO_FETCHED to true)
+        )
+        val olderRead = InMemorySharedPreferences(
+            mutableMapOf(ADVERTISING_ID to "ad-id", AD_TRACKING_ENABLED to true, ADVERTISING_INFO_FETCHED to true)
+        )
+
+        hydrateAdvertisingInfoCache(optedOut)
+        val cached = hydrateAdvertisingInfoCache(olderRead)
+
+        assertFalse(cached.adTrackingEnabled)
+        assertEquals("", cached.advertisingId)
+    }
+
+    // ---- subscribe, unsubscribe and token rotation ----
+
+    @Test
+    fun aSubscribeFromAnAnonymousAccount_isStillSent_whenTheUserThenSignsIn() {
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+        val lane = holdStorageLane()
+
+        DashX.subscribe("fcm-token")
+        DashX.setIdentity("A", "tokA")
+        lane.countDown()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("fcm-token", subscribes[0].input.value)
+        assertNull("sent for the account it was called under", subscribes[0].input.accountUid.getOrNull())
+        awaitUntil("the recorded token") { identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] == "fcm-token" }
+    }
+
+    @Test
+    fun aSubscribeDuringTheLoad_onAnAnonymousAccount_survivesSignInAndLogout() {
+        acceptPushSubscriptions()
+        configure()
+
+        DashX.subscribe("first")
+        DashX.setIdentity(null, null)
+        DashX.subscribe("second")
+        DashX.setIdentity("A", "tokA")
+        releaseStorage()
+
+        awaitUntil("both subscribes") { subscribes.map { it.input.value }.toSet() == setOf("first", "second") }
+    }
+
+    @Test
+    fun aSubscribeDuringTheLoad_forTheStoredUser_isDroppedWhenThatUserIsLoggedOut() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+
+        DashX.subscribe("fcm-token")
+        DashX.setIdentity(null, null)
+        releaseStorage()
+
+        settleSubscribes()
+        assertEquals(0, subscribes.size)
+    }
+
+    @Test
+    fun aSubscribeDuringTheLoad_afterAnotherUserSignedIn_isSentForThatUser() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+
+        DashX.subscribe("for-the-stored-user")
+        DashX.setIdentity("B", "tokB")
+        DashX.subscribe("for-b")
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        settleSubscribes()
+        assertEquals(listOf("for-b"), subscribes.map { it.input.value }.distinct())
+        assertEquals("B", subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun aSubscribe_calledBeforeALogoutDuringTheLoad_isDropped_andOneAfterSigningInAgainIsSent() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+
+        DashX.subscribe("before-logout")
+        DashX.setIdentity(null, null)
+        DashX.setIdentity("A", "newTok")
+        DashX.subscribe("after-sign-in")
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        settleSubscribes()
+        assertEquals(listOf("after-sign-in"), subscribes.map { it.input.value }.distinct())
+    }
+
+    @Test
+    fun aSubscribe_isDroppedWhenTheAccountIsSwitchedOrResetBeforeItRuns() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        var lane = holdStorageLane()
+        DashX.subscribe("before-switch")
+        DashX.setIdentity("B", "tokB")
+        lane.countDown()
+        settleSubscribes()
+
+        lane = holdStorageLane()
+        DashX.subscribe("before-reset")
+        DashX.reset()
+        lane.countDown()
+        settleSubscribes()
+
+        assertEquals(0, subscribes.size)
+    }
+
+    @Test
+    fun aRotatedTokenDuringTheLoad_isNotSubscribedAfterAnUnsubscribe() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+
+        DashXPush.onNewToken("rotated")
+        DashX.unsubscribe()
+        releaseStorage()
+
+        settleSubscribes()
+        assertEquals(0, subscribes.size)
+    }
+
+    @Test
+    fun aRotatedTokenDuringTheLoad_isSubscribedForTheStoredUser() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        configure()
+
+        DashXPush.onNewToken("rotated")
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("A", subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun anUnsubscribeWithNothingToDo_doesNotHoldBackTheSubscribeCalledRightAfterIt() {
+        acceptPushSubscriptions()
+        val unsubscribed = AtomicReference<Boolean?>(null)
+        configure()
+        releaseStorage()
+
+        DashX.unsubscribe(onSuccess = { unsubscribed.set(it) })
+        DashX.subscribe("fcm-token")
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals(false, unsubscribed.get())
+        assertEquals(0, unsubscribes.size)
+    }
+
+    @Test
+    fun aSubscribeFromTheUnsubscribeCallback_isSent() {
+        storeDeviceToken("old")
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        DashX.unsubscribe(onSuccess = { DashX.subscribe("new") })
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("new", subscribes[0].input.value)
+        assertEquals(listOf("old"), unsubscribes.map { it.input.value })
+    }
+
+    @Test
+    fun anUnsubscribeStillDeletingItsToken_keepsSubscribesOut_evenAfterASecondOneFoundNothingToDo() {
+        storeDeviceToken("old")
+        val deleting = CountDownLatch(1)
+        val deleted = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(deleteFirebaseToken = {
+            deleting.countDown()
+            deleted.await()
+            null
+        })
+        val firstFinished = AtomicBoolean(false)
+        val second = AtomicReference<Boolean?>(null)
+        configure()
+        releaseStorage()
+
+        DashX.unsubscribe(onSuccess = { firstFinished.set(true) })
+        assertTrue(deleting.await(5, TimeUnit.SECONDS))
+        assertNull("cleared before the token is deleted", identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+        DashX.unsubscribe(onSuccess = { second.set(it) })
+        awaitUntil("the second unsubscribe") { second.get() == false }
+
+        DashX.subscribe("while-deleting")
+        settleSubscribes()
+        assertEquals(0, subscribes.size)
+
+        deleted.complete(Unit)
+        awaitUntil("the first unsubscribe") { firstFinished.get() }
+        assertEquals(listOf("old"), unsubscribes.map { it.input.value })
+        DashX.subscribe("afterwards")
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("afterwards", subscribes[0].input.value)
+    }
+
+    @Test
+    fun aFirstSubscribeAnsweredDuringAnUnsubscribe_isUnsubscribed() {
+        val sent = CountDownLatch(1)
+        val answered = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(beforeSubscribeIsAnswered = {
+            sent.countDown()
+            answered.await()
+        })
+        configure()
+        releaseStorage()
+
+        DashX.subscribe("first")
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        DashX.unsubscribe()
+        answered.complete(Unit)
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals(listOf("first"), unsubscribes.map { it.input.value })
+        drainStorageLane()
+        assertNull("not recorded as subscribed", identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+    }
+
+    @Test
+    fun aRotatedTokenAcceptedDuringAnUnsubscribe_isUnsubscribedAlongWithTheRecordedOne() {
+        storeDeviceToken("old")
+        val sent = CountDownLatch(1)
+        val answered = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(
+            beforeSubscribeIsAnswered = {
+                sent.countDown()
+                answered.await()
+            },
+            knownTokens = setOf("rotated")
+        )
+        val unsubscribed = AtomicReference<Boolean?>(null)
+        configure()
+        releaseStorage()
+
+        DashX.subscribe("rotated")
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        DashX.unsubscribe(onSuccess = { unsubscribed.set(it) })
+        answered.complete(Unit)
+
+        awaitUntil("the result") { unsubscribed.get() != null }
+        assertEquals(listOf("old", "rotated"), unsubscribes.map { it.input.value })
+        assertEquals("one of the two was found", true, unsubscribed.get())
+    }
+
+    @Test
+    fun everyFirstSubscribeAcceptedDuringAnUnsubscribe_isUnsubscribed() {
+        val sent = CountDownLatch(2)
+        val answered = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(beforeSubscribeIsAnswered = {
+            sent.countDown()
+            answered.await()
+        })
+        val unsubscribed = AtomicReference<Boolean?>(null)
+        configure()
+        releaseStorage()
+
+        DashX.subscribe("first")
+        DashX.subscribe("second")
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        DashX.unsubscribe(onSuccess = { unsubscribed.set(it) })
+        answered.complete(Unit)
+
+        awaitUntil("the result") { unsubscribed.get() != null }
+        assertEquals(setOf("first", "second"), unsubscribes.map { it.input.value }.toSet())
+        assertEquals(2, unsubscribes.size)
+        assertEquals(false, unsubscribed.get())
+    }
+
+    @Test
+    fun resetThenShutdown_whileTheLaneIsBusy_stillClearsTheSubscriptionForTheNextAccount() {
+        storeDeviceToken("old")
+        val deletions = AtomicInteger()
+        acceptPushSubscriptions(deleteFirebaseToken = {
+            deletions.incrementAndGet()
+            null
+        })
+        configure()
+        releaseStorage()
+
+        val lane = holdStorageLane()
+        DashX.reset()
+        DashX.shutdown()
+        lane.countDown()
+        drainStorageLane()
+
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+        assertEquals("the Firebase token's deletion was started", 1, deletions.get())
+
+        configure()
+        releaseStorage()
+        DashX.subscribe("old")
+        awaitUntil("the next account's subscribe") { subscribes.any { it.input.value == "old" } }
+    }
+
+    @Test
+    fun subscribeAfterResetShutdownAndConfigure_asksFirebaseForATokenOnlyOnceTheOldOneIsDeleted() {
+        storeDeviceToken("old")
+        val firebaseToken = AtomicReference("old")
+        acceptPushSubscriptions(
+            deleteFirebaseToken = {
+                firebaseToken.set("new")
+                null
+            },
+            firebaseToken = { firebaseToken.get() }
+        )
+        configure()
+        releaseStorage()
+
+        val lane = holdStorageLane()
+        DashX.reset()
+        DashX.shutdown()
+        configure()
+        DashX.subscribe()
+        lane.countDown()
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        settleSubscribes()
+        assertEquals(listOf("new"), subscribes.map { it.input.value }.distinct())
+    }
+
+    @Test
+    fun subscribeAfterShutdown_waitsForTheTokenDeletionOfASubscribeAcceptedDuringTheUnsubscribe() {
+        val firebaseToken = AtomicReference("old")
+        val sent = CountDownLatch(1)
+        val answered = CompletableDeferred<Unit>()
+        val deleting = CountDownLatch(1)
+        val deleted = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(
+            beforeSubscribeIsAnswered = {
+                sent.countDown()
+                answered.await()
+            },
+            deleteFirebaseToken = {
+                deleting.countDown()
+                deleted.await()
+                firebaseToken.set("new")
+                null
+            },
+            firebaseToken = { firebaseToken.get() }
+        )
+        configure()
+        releaseStorage()
+
+        DashX.subscribe("old")
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        DashX.unsubscribe()
+        answered.complete(Unit)
+        assertTrue("the accepted token is being deleted", deleting.await(5, TimeUnit.SECONDS))
+        DashX.shutdown()
+        configure()
+        releaseStorage()
+        val before = subscribes.size
+
+        DashX.subscribe()
+        settleSubscribes()
+        assertEquals("nothing is asked for while the token is deleted", before, subscribes.size)
+        deleted.complete(Unit)
+
+        awaitUntil("the subscribe") { subscribes.size > before }
+        settleSubscribes()
+        assertEquals(listOf("new"), subscribes.drop(before).map { it.input.value }.distinct())
+    }
+
+    /** Signed in as A, with Firebase holding back its answers to token requests until a test releases them. */
+    private fun signedInWithLateFirebaseAnswers(): CopyOnWriteArrayList<(String) -> Unit> {
+        store("A", "anon-A", "tokenA")
+        val pendingAnswers = CopyOnWriteArrayList<(String) -> Unit>()
+        acceptPushSubscriptions(onFirebaseTokenRequested = { pendingAnswers.add(it) })
+        configure()
+        releaseStorage()
+        return pendingAnswers
+    }
+
+    @Test
+    fun aTokenFirebaseHandsOverLate_isSubscribed_whenNothingChangedMeanwhile() {
+        val pendingAnswers = signedInWithLateFirebaseAnswers()
+
+        DashX.subscribe()
+        awaitUntil("the request") { pendingAnswers.size == 1 }
+        pendingAnswers.single()("late")
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("late", subscribes[0].input.value)
+        assertEquals("A", subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun aTokenFirebaseHandsOverLate_isNotSubscribed_afterAnUnsubscribeMadeMeanwhile() {
+        val pendingAnswers = signedInWithLateFirebaseAnswers()
+        val unsubscribed = AtomicReference<Boolean?>(null)
+
+        DashX.subscribe()
+        awaitUntil("the request") { pendingAnswers.size == 1 }
+        DashX.unsubscribe(onSuccess = { unsubscribed.set(it) })
+        awaitUntil("the unsubscribe") { unsubscribed.get() == false }
+        assertEquals("the account the subscribe was made for is still current", "A", DashX.account.get().uid)
+        pendingAnswers.single()("late")
+
+        settleSubscribes()
+        assertEquals(0, subscribes.size)
+    }
+
+    @Test
+    fun aTokenFirebaseHandsOverLate_isNotSubscribed_afterAnAccountSwitchMadeMeanwhile() {
+        val pendingAnswers = signedInWithLateFirebaseAnswers()
+
+        DashX.subscribe()
+        awaitUntil("the request") { pendingAnswers.size == 1 }
+        DashX.setIdentity("B", "tokB")
+        pendingAnswers.single()("late")
+
+        settleSubscribes()
+        assertEquals(0, subscribes.size)
+    }
+
+    @Test
+    fun subscribeWithNoDeletionPending_asksFirebaseAtOnce() {
+        acceptPushSubscriptions(firebaseToken = { "current" })
+        configure()
+        releaseStorage()
+
+        DashX.subscribe()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals("current", subscribes[0].input.value)
+    }
+
+    @Test
+    fun anUnsubscribeCutShortByShutdown_reportsNothing() {
+        acceptPushSubscriptions()
+        val reported = AtomicReference<Any?>(null)
+        configure()
+        releaseStorage()
+
+        val lane = holdStorageLane()
+        DashX.unsubscribe(onSuccess = { reported.set(it) }, onError = { reported.set(it) })
+        DashX.shutdown()
+        lane.countDown()
+        drainStorageLane()
+
+        Thread.sleep(150)
+        assertNull(reported.get())
+    }
+
+    // ---- host callbacks that change the identity or the SDK ----
+
+    @Test
+    fun anIdentityIsSaved_beforeItsTerminationCallbackReconfiguresTheSdk() {
+        store("A", "anon-A", "tokenA")
+        configure()
+        releaseStorage()
+        ChatCoordinator.open(ChatSessionKey("identity", "conversation")).setOnTerminated {
+            DashX.shutdown()
+            configure()
+        }
+
+        DashX.setIdentity("B", "tokB")
+        runBlocking { withTimeout(5000) { DashX.awaitStorageReady() } }
+        drainStorageLane()
+
+        assertEquals("B", DashX.account.get().uid)
+        assertEquals("tokB", DashX.getIdentityToken())
+        assertEquals("B", storedUid())
+        assertEquals("tokB", storedToken())
+    }
+
+    @Test
+    fun anIdentitySetFromATerminationCallback_isNotOverwrittenByTheLoadThatCalledIt() {
+        store("A", "anon-A", "tokenA")
+        configure()
+        ChatCoordinator.open(ChatSessionKey("identity", "conversation")).setOnTerminated {
+            DashX.setIdentity("C", "tokC")
+        }
+
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        assertEquals("C", DashX.account.get().uid)
+        assertEquals("tokC", DashX.getIdentityToken())
+        assertEquals("C", storedUid())
+        assertEquals("tokC", storedToken())
+    }
+
+    @Test
+    fun aListenerReplayDeliveredLate_onAnEndedLease_showsTheEndNotTheSessionsState() {
+        store("A", "anon-A", "tokenA")
+        val callbacks = QueuedDispatcher()
+        val delivered = CopyOnWriteArrayList<ConversationState>()
+        val key = ChatSessionKey("identity", "conversation")
+        configure()
+        DashX.setCallbackDispatcher(callbacks)
+
+        val storedUsersLease = ChatCoordinator.open(key)
+        storedUsersLease.addStateListener(ConversationStateListener { delivered.add(it) })
+        DashX.setIdentity("B", "tokB")
+        val newUsersLease = ChatCoordinator.open(key)
+        releaseStorage()
+        callbacks.runAll()
+
+        assertFalse("the session lives on for the new user", newUsersLease.state.value is ConversationState.Error)
+        assertTrue(delivered.isNotEmpty())
+        delivered.forEach { state ->
+            assertTrue("got $state", state is ConversationState.Error && state.cause is DashXError.SessionEnded)
+        }
+    }
+
+    // ---- a request bound to an identity session ----
+
+    private fun requestWith(vararg headers: Pair<String, String>): HttpRequest =
+        HttpRequest.Builder(HttpMethod.Post, "http://127.0.0.1/graphql")
+            .apply { headers.forEach { (name, value) -> addHeader(name, value) } }
+            .build()
+
+    private fun accountOf(uid: String, token: String?, sessionGeneration: Long) =
+        DashX.Companion.AccountSnapshot(uid, "anon", token, sessionGeneration)
+
+    @Test
+    fun aRequestBoundToAnEndedSession_isRefusedBeforeItCanCarryTheNextUsersToken() {
+        val request = requestWith("X-Public-Key" to "public-key", DashX.SESSION_GENERATION_HEADER to "3")
+
+        try {
+            DashX.authorize(request, accountOf("B", "tokB", sessionGeneration = 4))
+            fail("the request was let through")
+        } catch (_: ApolloNetworkException) {
+        }
+    }
+
+    @Test
+    fun aRequestBoundToTheCurrentSession_isSentWithItsToken_andWithoutTheBinding() {
+        val request = requestWith("X-Public-Key" to "public-key", DashX.SESSION_GENERATION_HEADER to "3")
+
+        val sent = DashX.authorize(request, accountOf("A", "tokA", sessionGeneration = 3))
+
+        assertEquals(
+            mapOf("X-Public-Key" to "public-key", "X-Identity-Token" to "tokA"),
+            sent.headers.associate { it.name to it.value }
+        )
+    }
+
+    @Test
+    fun anUnboundRequest_isSentWithTheTokenHeldNow() {
+        val request = requestWith("X-Public-Key" to "public-key")
+
+        val sent = DashX.authorize(request, accountOf("A", "tokA", sessionGeneration = 3))
+        val anonymous = DashX.authorize(request, accountOf("A", null, sessionGeneration = 3))
+
+        assertEquals("tokA", sent.headers.single { it.name == "X-Identity-Token" }.value)
+        assertEquals(listOf("X-Public-Key"), anonymous.headers.map { it.name })
+    }
+
+    @Test
+    fun aRequestMadeUnderAnEndedSession_neverReachesTheServer() {
+        store("A", "anon-A", "tokenA")
+        UnansweringServer().use { server ->
+            val error = AtomicReference<DashXError?>(null)
+            configure(baseURI = server.url)
+            releaseStorage()
+
+            DashX.executeQuery(
+                SummarizeInAppChatUnreadQuery(identityId = "identity"),
+                onError = { error.set(it) },
+                expectedSessionGeneration = DashX.currentSessionGeneration() - 1
+            ) {}
+
+            awaitUntil("the refusal") { error.get() != null }
+            assertFalse("nothing was sent", server.connected.await(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    // ---- notification events recorded before configure() ----
+
+    @Test
+    fun eventsRecordedBeforeConfigure_areReplayedForTheStoredAccount_notTheOneSignedInSince() {
+        store("A", "anon-A", "tokenA")
+        val replayedFor = AtomicReference<Pair<String?, String?>?>(null)
+        PendingNotificationTracker.eventReplay = { _, _, _, identity -> replayedFor.set(identity) }
+        PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
+        configure()
+
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        awaitUntil("the replay") { replayedFor.get() != null }
+        assertEquals("A" to "anon-A", replayedFor.get())
+    }
+
+    @Test
+    fun aTapRecordedWhileStorageLoads_waitsForTheLoad_andIsReplayedForTheStoredAccount() {
+        store("A", "anon-A", "tokenA")
+        val replayedFor = CopyOnWriteArrayList<Pair<String?, String?>?>()
+        PendingNotificationTracker.eventReplay = { _, _, _, identity -> replayedFor.add(identity) }
+        configure()
+
+        PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
+        assertTrue("not replayed before the stored account is known", replayedFor.isEmpty())
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        awaitUntil("the replay") { replayedFor.isNotEmpty() }
+        assertEquals(listOf<Pair<String?, String?>?>("A" to "anon-A"), replayedFor.toList())
+    }
+
+    @Test
+    fun aTapReplayedRightAfterTheLoad_isStillForTheStoredAccount() {
+        store("A", "anon-A", "tokenA")
+        val replayedFor = CopyOnWriteArrayList<Pair<String?, String?>?>()
+        PendingNotificationTracker.eventReplay = { _, _, _, identity -> replayedFor.add(identity) }
+        configure()
+        DashX.setIdentity("B", "tokB")
+        releaseStorage()
+
+        PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
+
+        assertEquals(listOf<Pair<String?, String?>?>("A" to "anon-A"), replayedFor.toList())
+    }
+
+    @Test
+    fun aSecondConfigure_justBeforeTheLoadCompletes_stillReplaysForTheStoredAccount() {
+        store("A", "anon-A", "tokenA")
+        val replayedFor = CopyOnWriteArrayList<Pair<String?, String?>?>()
+        PendingNotificationTracker.eventReplay = { _, _, _, identity -> replayedFor.add(identity) }
+        PendingNotificationTracker.enqueueEvent(context, "Push Notification Tapped", hashMapOf("id" to "n1"))
+        // Holds the load after it has published the account and before it completes.
+        val queueFile = CountDownLatch(1)
+        context.fileGates[EVENT_QUEUE_PREFS] = queueFile
+        configure()
+        storageGate.countDown()
+        awaitUntil("the published account") { DashX.account.get().storageResolved }
+        assertFalse(DashX.isStorageReady())
+
+        DashX.setIdentity("B", "tokB")
+        configure()
+        queueFile.countDown()
+        runBlocking { withTimeout(5000) { DashX.awaitStorageReady() } }
+        drainStorageLane()
+
+        awaitUntil("the replay") { replayedFor.isNotEmpty() }
+        assertEquals(listOf<Pair<String?, String?>?>("A" to "anon-A"), replayedFor.toList())
+    }
+
+    // ---- the event queue's replay function ----
+
+    @Test
+    fun aReplayFunctionTheHostSetsAfterConfigure_isNotReplacedByTheLoad() {
+        val hosts: suspend (String, String?, String?, String?, Long) -> Boolean = { _, _, _, _, _ -> true }
+        configure()
+
+        EventQueue.shared().trackFunction = hosts
+        releaseStorage()
+
+        assertTrue(EventQueue.shared().trackFunction === hosts)
+    }
+
+    // ---- shutdown() while operations wait for storage ----
+
+    @Test
+    fun shutdownDuringTheLoad_cancelsWaitingOperations_withoutReportingOrSending() {
+        store("A", "anon-A", "tokenA")
+        acceptPushSubscriptions()
+        val chatError = AtomicReference<DashXError?>(null)
+        val preferencesError = AtomicReference<DashXError?>(null)
+        configure()
+
+        DashX.summarizeInAppChatUnread("identity", onSuccess = {}, onError = { chatError.set(it) })
+        DashX.fetchStoredPreferences(onSuccess = {}, onError = { preferencesError.set(it) })
+        DashX.subscribe("fcm-token")
+        val identify = DashX.identifyJob(hashMapOf("email" to "user@example.com"))
+        DashX.shutdown()
+
+        runBlocking { withTimeout(5000) { identify.join() } }
+        assertTrue(identify.isCancelled)
+        storageGate.countDown()
+        settleSubscribes()
+        assertNull(chatError.get())
+        assertNull(preferencesError.get())
+        assertEquals(0, subscribes.size)
+    }
+
+    // ---- cancelling an operation that waited for storage ----
+
+    @Test
+    fun cancellingAnIdentifyThatWaitedForStorage_cancelsItsRequest() {
+        UnansweringServer().use { server ->
+            configure(baseURI = server.url)
+
+            val job = DashX.identifyJob(hashMapOf("email" to "user@example.com"))
+            releaseStorage()
+            assertTrue("the request was sent", server.connected.await(10, TimeUnit.SECONDS))
+            job.cancel()
+
+            assertTrue("the request was cancelled", server.disconnected.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun cancellingAChatOperationThatWaitedForStorage_cancelsItsRequest() {
+        store("A", "anon-A", "tokenA")
+        UnansweringServer().use { server ->
+            configure(baseURI = server.url)
+
+            val job = DashX.summarizeInAppChatUnreadJob("identity", onSuccess = {}, onError = {})
+            releaseStorage()
+            assertTrue("the request was sent", server.connected.await(10, TimeUnit.SECONDS))
+            job.cancel()
+
+            assertTrue("the request was cancelled", server.disconnected.await(5, TimeUnit.SECONDS))
+        }
+    }
+}

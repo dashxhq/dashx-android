@@ -2,6 +2,26 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **`DashX.configure()` no longer blocks the main thread on Android Keystore or heavy startup I/O.**
+  Opening `EncryptedSharedPreferences` (and migrating legacy preferences, loading the offline
+  event queue, flushing pending notification tracking, and discovering library info providers) now
+  runs on a background IO lane instead of synchronously inside `Application.onCreate()`. This
+  eliminates startup ANRs when Android's `keystore2` service is slow or busy, including background
+  process starts triggered by push notifications. Note: the synchronous `DashX.getIdentityToken()`
+  and `DashX.hasIdentityToken` getters may return `null` / `false` if called immediately after
+  `DashX.configure()` before background storage load completes (and before an explicit
+  `setIdentity()`); all asynchronous SDK operations automatically wait for storage load to finish.
+- **`setIdentity()`, `setIdentityTokenProvider()`, `reset()`, `subscribe()`, `unsubscribe()`,
+  `SystemContext.fetchSystemContext()`, and `PermissionUtils` no longer block the main thread on
+  Keystore initialization.** Storage loads and writes run on a serialized background lane,
+  permission-rationale flags use dedicated plain `SharedPreferences` (with off-thread upgrade
+  migration), and advertising info is served from an in-memory cache.
+- **Eliminated duplicate advertising-info fetches at startup** in `SystemContext.configure()`.
+
 ## [1.7.0] — 2026-12-01
 
 ### Added

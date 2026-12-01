@@ -39,13 +39,50 @@ private var dashXSharedPreferences: SharedPreferences? = null
 // for every event on the caller's thread.
 fun getDashXSharedPreferences(context: Context): SharedPreferences =
     dashXSharedPreferences ?: synchronized(dashXSharedPreferencesLock) {
-        dashXSharedPreferences ?: openDashXSharedPreferences(context.applicationContext ?: context)
+        dashXSharedPreferences ?: openThroughSeam(context.applicationContext ?: context)
             .also { dashXSharedPreferences = it }
     }
 
+/** The preferences when they are already open, without opening them or waiting for another thread that is. */
+internal fun getDashXSharedPreferencesIfLoaded(): SharedPreferences? = dashXSharedPreferences
+
+/**
+ * False only when [openDashXSharedPreferences] hit a Keystore or crypto error on API 23+ and fell
+ * back to the plaintext legacy file, so one-time migrations stay pending until encrypted storage
+ * recovers.
+ */
+@Volatile
+internal var dashXSharedPreferencesOpenedPrimaryStore: Boolean = false
+
+/** Visible for testing — replaces how the preferences are opened. */
+internal var sharedPreferencesOpener: (Context) -> SharedPreferences = ::openDashXSharedPreferences
+
+private fun openThroughSeam(context: Context): SharedPreferences {
+    // A test opener stands for the primary store unless it says otherwise; the real one reports its own outcome.
+    dashXSharedPreferencesOpenedPrimaryStore = true
+    return sharedPreferencesOpener(context)
+}
+
 /** Visible for testing — drops the cached preferences so the next read opens them again. */
 internal fun resetDashXSharedPreferencesForTesting() {
-    dashXSharedPreferences = null
+    synchronized(dashXSharedPreferencesLock) {
+        dashXSharedPreferences = null
+        dashXSharedPreferencesOpenedPrimaryStore = false
+        sharedPreferencesOpener = ::openDashXSharedPreferences
+        resetAdvertisingInfoCacheForTesting()
+    }
+}
+
+/**
+ * Visible for testing — as [resetDashXSharedPreferencesForTesting], with [opener] opening them next.
+ * In one step, so work left running by an earlier test cannot open them with the default opener
+ * in between.
+ */
+internal fun resetDashXSharedPreferencesForTesting(opener: (Context) -> SharedPreferences) {
+    synchronized(dashXSharedPreferencesLock) {
+        resetDashXSharedPreferencesForTesting()
+        sharedPreferencesOpener = opener
+    }
 }
 
 /** Reads [key], or null when the stored value cannot be decrypted; see [readOrDrop]. */
@@ -87,10 +124,14 @@ private fun openDashXSharedPreferences(context: Context): SharedPreferences {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
             migrateFromLegacyPrefs(context, encryptedPrefs)
+            dashXSharedPreferencesOpenedPrimaryStore = true
             return encryptedPrefs
         } catch (_: Exception) {
             // Fall through to unencrypted SharedPreferences
+            dashXSharedPreferencesOpenedPrimaryStore = false
         }
+    } else {
+        dashXSharedPreferencesOpenedPrimaryStore = true
     }
     return context.getSharedPreferences(getPrefKey(context), Context.MODE_PRIVATE)
 }

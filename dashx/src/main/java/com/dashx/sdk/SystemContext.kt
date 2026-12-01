@@ -64,9 +64,15 @@ class SystemContext {
         fun configure(context: Context): SystemContext {
             detectLibraryInfoProvider()
             INSTANCE.init(context)
-            getAdvertisingInfo(context)
             return INSTANCE
         }
+
+        /** Sets the context alone: no disk access and no advertising-info fetch, so it is safe on the main thread. */
+        internal fun setContext(context: Context) {
+            INSTANCE.context = context.applicationContext ?: context
+        }
+
+        internal fun detectLibraryInfo() = detectLibraryInfoProvider()
 
         private fun detectLibraryInfoProvider() {
             try {

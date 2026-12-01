@@ -42,9 +42,7 @@ object DashXPush {
         remoteMessage.data.containsKey("dashx")
 
     fun onNewToken(token: String) {
-        if (DashX.isIdentified) {
-            DashX.subscribe(token)
-        }
+        DashX.onNewPushToken(token)
     }
 
     /**
