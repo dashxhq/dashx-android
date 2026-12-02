@@ -139,4 +139,19 @@ class CampaignSessionTest {
         }
         assertEquals(summer, CampaignSession(changed).touch(2))
     }
+
+    @Test
+    fun clockSetBackBeyondTheSkewTolerance_endsTheSession() {
+        val tolerance = CampaignSession.CLOCK_SKEW_TOLERANCE_MS
+        val session = CampaignSession(InMemorySharedPreferences())
+
+        session.set(spring, 10 * minute)
+        assertEquals(spring, session.touch(10 * minute))
+        assertEquals(spring, session.touch(10 * minute - tolerance))
+        assertNull(session.touch(10 * minute - tolerance - 1))
+
+        // Hours back no longer keeps a campaign set between events.
+        session.set(spring, 10 * 60 * minute)
+        assertNull(session.touch(7 * 60 * minute))
+    }
 }

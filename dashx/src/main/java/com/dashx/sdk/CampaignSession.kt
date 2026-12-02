@@ -97,16 +97,17 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
         val started = startedAt
         val last = lastActivityAt
         val isActive = started != null && last != null &&
-            now - last < IDLE_TIMEOUT_MS && now - started < MAX_LENGTH_MS
+            isWithin(IDLE_TIMEOUT_MS, last, now) && isWithin(MAX_LENGTH_MS, started, now)
         val previousCampaign = campaign
         val hadLanding = landingSetAt != null
         if (!isActive) {
             startedAt = now
             // A campaign set without an event in the idle timeout since is a visit that ended.
             val setAt = landingSetAt
-            if (setAt == null || now - setAt >= IDLE_TIMEOUT_MS) campaign = null
+            if (setAt == null || !isWithin(IDLE_TIMEOUT_MS, setAt, now)) campaign = null
         }
-        lastActivityAt = now
+        // An event timestamped before the latest activity keeps it.
+        lastActivityAt = if (isActive && last != null) maxOf(last, now) else now
         if (landing != null) campaign = landing
         landingSetAt = null
         val saved = savedActivityAt
@@ -180,6 +181,19 @@ internal class CampaignSession(private var preferences: SharedPreferences? = nul
 
     companion object {
         const val IDLE_TIMEOUT_MS = 30 * 60 * 1000L
+
+        /**
+         * How far `now` may fall behind the session's timestamps, as with an NTP correction or events
+         * stamped concurrently, before a backward clock jump ends the session. A smaller step back
+         * during inactivity can't be told apart from elapsed time.
+         */
+        const val CLOCK_SKEW_TOLERANCE_MS = 60 * 1000L
+
+        /** Whether [now] is less than [limit] after [start], and no more than [CLOCK_SKEW_TOLERANCE_MS] before it. */
+        private fun isWithin(limit: Long, start: Long, now: Long): Boolean {
+            val elapsed = now - start
+            return elapsed >= -CLOCK_SKEW_TOLERANCE_MS && elapsed < limit
+        }
 
         const val MAX_LENGTH_MS = 24 * 60 * 60 * 1000L
 
