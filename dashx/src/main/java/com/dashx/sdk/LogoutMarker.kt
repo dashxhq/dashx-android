@@ -104,8 +104,8 @@ internal object LogoutMarker {
         synchronized(lock) {
             if (!onDisk || generation != savedAt || !(encrypted || signedIn)) return
             runCatching {
-                onDisk = false
                 file(ctx).edit().clear().apply()
+                onDisk = false
             }.onFailure { DashXLog.e(TAG, "Failed to settle the logout marker: ${it.message}") }
         }
     }

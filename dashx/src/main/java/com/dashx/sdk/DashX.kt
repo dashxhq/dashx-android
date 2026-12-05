@@ -3170,7 +3170,12 @@ class DashX {
                             if (inFlightDrained) return
                             inFlightDrained = true
                             inFlightSubscribes?.await()
-                            lateSavedToken = withContext(storageDispatcher) { takeSavedDeviceToken(ctx) }
+                            // Not left to escape: these scopes have no handler, and it would crash the host.
+                            lateSavedToken = withContext(storageDispatcher) {
+                                runCatching { takeSavedDeviceToken(ctx) }
+                                    .onFailure { DashXLog.e(tag, "Failed to clear the recorded push subscription: ${it.message}") }
+                                    .getOrNull()
+                            }
                             staleTokens.addAll(takeStaleSubscribedTokens())
                         }
 

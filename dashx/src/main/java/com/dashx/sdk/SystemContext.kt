@@ -58,8 +58,8 @@ class SystemContext {
 
         private var INSTANCE: SystemContext = SystemContext()
 
-        private var libraryName = BuildConfig.LIBRARY_NAME
-        private var libraryVersion = BuildConfig.VERSION_NAME
+        @Volatile private var libraryName = BuildConfig.LIBRARY_NAME
+        @Volatile private var libraryVersion = BuildConfig.VERSION_NAME
 
         fun configure(context: Context): SystemContext {
             detectLibraryInfoProvider()

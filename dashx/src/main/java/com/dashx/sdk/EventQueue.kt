@@ -127,7 +127,10 @@ class EventQueue private constructor() {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         } catch (t: Throwable) {
             // Without its file the queue still sends what it holds in memory.
-            synchronized(lock) { flushDeferred = false }
+            synchronized(lock) {
+                if (!scope.isActive) scope = newScope()
+                flushDeferred = false
+            }
             throw t
         }
         configure(preferences)
