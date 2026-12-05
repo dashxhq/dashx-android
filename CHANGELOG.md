@@ -2,12 +2,12 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [1.8.0] — 2026-12-02
 
 ### Added
 
 - **Recovery of an interrupted logout.** On the next launch, DashX can recover a logout interrupted
-  before its identity write completed and resume push cleanup for an interrupted `reset()`.
+  before its identity write completed, so the logged-out account is not loaded again.
 
 ### Changed
 
@@ -35,6 +35,8 @@ All notable changes to `dashx-android` are documented in this file. Format loose
   permission-rationale flags use dedicated plain `SharedPreferences` (with off-thread upgrade
   migration), and advertising info is served from an in-memory cache.
 - **Eliminated duplicate advertising-info fetches at startup** in `SystemContext.configure()`.
+- **An account saved without an identity token while the Keystore was unavailable no longer picks
+  up the previous account's token** once encrypted storage opens again.
 
 ## [1.7.0] — 2026-12-01
 

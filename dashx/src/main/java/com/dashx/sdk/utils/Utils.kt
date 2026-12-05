@@ -136,8 +136,11 @@ private fun openDashXSharedPreferences(context: Context): SharedPreferences {
     return context.getSharedPreferences(getPrefKey(context), Context.MODE_PRIVATE)
 }
 
-private fun migrateFromLegacyPrefs(context: Context, encryptedPrefs: SharedPreferences) {
-    val legacyPrefs = context.getSharedPreferences(getPrefKey(context), Context.MODE_PRIVATE)
+private fun migrateFromLegacyPrefs(context: Context, encryptedPrefs: SharedPreferences) =
+    migrateLegacyPrefs(context.getSharedPreferences(getPrefKey(context), Context.MODE_PRIVATE), encryptedPrefs)
+
+/** Moves what the plaintext file holds into the encrypted one. */
+internal fun migrateLegacyPrefs(legacyPrefs: SharedPreferences, encryptedPrefs: SharedPreferences) {
     val entries = legacyPrefs.all
     if (entries.isEmpty()) return
 
@@ -150,6 +153,11 @@ private fun migrateFromLegacyPrefs(context: Context, encryptedPrefs: SharedPrefe
             is Int -> editor.putInt(key, value)
             is Float -> editor.putFloat(key, value)
         }
+    }
+    // A removed value is not among the entries: an account saved here without a token must not
+    // be left with the token the encrypted file holds for the account before it.
+    if (SHARED_PREFERENCES_KEY_ACCOUNT_UID in entries && SHARED_PREFERENCES_KEY_IDENTITY_TOKEN !in entries) {
+        editor.remove(SHARED_PREFERENCES_KEY_IDENTITY_TOKEN)
     }
     editor.apply()
     legacyPrefs.edit().clear().apply()
