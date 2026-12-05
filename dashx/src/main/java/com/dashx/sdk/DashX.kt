@@ -108,20 +108,42 @@ class DashX {
             val identityRevision: Long = 0L,
             /** Bumped when [reset] replaces the anonymous uid. */
             val anonymousUidRevision: Long = 0L,
-            /** False from configure() until the stored identity has been loaded. */
-            val storageResolved: Boolean = true,
-            /** Whether the stored token may still be restored by the load in flight. Cleared by
-             * reset(), a logout, an explicit token, or an identity switch, so none of them can be
-             * followed by the old token coming back. */
-            val storageTokenEligible: Boolean = false,
-            /** The host named a uid without a token while storage was loading: the load restores
-             * the stored token when it belongs to that uid, as configure() used to before it. */
-            val tokenPendingFromStorage: Boolean = false,
+            /** Where configure()'s load of the stored identity stands for this account. */
+            val storage: StorageState = StorageState.RESOLVED,
             /** Bumped by a logout made while storage was loading. That logout leaves
              * [sessionGeneration] alone, as the stored account may be anonymous; when it turns out
              * to be signed in, work called before the logout is told apart by this. */
             val unresolvedLogoutRevision: Long = 0L
-        )
+        ) {
+            /** False from configure() until the stored identity has been loaded. */
+            val storageResolved: Boolean get() = storage == StorageState.RESOLVED
+
+            /** Whether the stored token may still be restored by the load in flight. */
+            val storageTokenEligible: Boolean
+                get() = storage == StorageState.LOADING_UNTOUCHED || storage == StorageState.LOADING_PENDING_TOKEN
+
+            /** Whether the load restores the stored token when it belongs to the uid the host named. */
+            val tokenPendingFromStorage: Boolean get() = storage == StorageState.LOADING_PENDING_TOKEN
+        }
+
+        internal enum class StorageState {
+            /** The stored identity has been loaded, or the SDK is not configured. */
+            RESOLVED,
+
+            /** Loading, and the host has set no identity: the stored one is published, token included. */
+            LOADING_UNTOUCHED,
+
+            /** Loading, and the host named a uid without a token: the load restores the stored
+             * token when it belongs to that uid, as configure() used to before it. */
+            LOADING_PENDING_TOKEN,
+
+            /** Loading, after a reset(), a logout, an explicit token or an identity switch: none
+             * of them can be followed by the stored token coming back. */
+            LOADING_OVERRIDDEN;
+
+            /** As it stands once the stored token may no longer be restored. */
+            fun overridden(): StorageState = if (this == RESOLVED) RESOLVED else LOADING_OVERRIDDEN
+        }
 
         /** What the storage load read, for work that was started before it finished. */
         internal data class LoadedStorage(
@@ -199,8 +221,28 @@ class DashX {
             block(session.ready.await())
         }
 
+        /**
+         * Whether the signed-in user the load found stored is no longer the one [call] was made
+         * for: the host has logged out since, even if the same user is back, or, for a call made
+         * before the host set an identity, has signed in as someone else. With no user stored
+         * there is nobody to have left; signing in from an anonymous account is not a change of owner.
+         */
+        internal fun storedUserLeft(
+            session: StorageSession,
+            call: AccountSnapshot,
+            now: AccountSnapshot,
+            storedUid: String?
+        ): Boolean {
+            if (storedUid == null) return false
+            val loggedOut = now.unresolvedLogoutRevision != call.unresolvedLogoutRevision
+            val replaced = call.identityRevision == session.initIdentityRevision &&
+                now.identityRevision != session.initIdentityRevision &&
+                now.uid != storedUid
+            return loggedOut || replaced
+        }
+
         /** What an operation is called under: the storage session, whether it had loaded, and the account. */
-        private data class CallContext(
+        internal data class CallContext(
             val session: StorageSession,
             val wasReady: Boolean,
             val snapshot: AccountSnapshot
@@ -209,9 +251,9 @@ class DashX {
         /**
          * Taken in one step under [identityLock], which configure() and shutdown() replace the
          * session and its account under, so a call never pairs one session with another's account.
-         * Not for callers that may hold a conversation session's lock, which is taken after this one.
+         * Not for callers that hold a conversation session's lock, which is taken after this one.
          */
-        private fun captureCall(): CallContext = synchronized(identityLock) {
+        internal fun captureCall(): CallContext = synchronized(identityLock) {
             val session = storageSession
             CallContext(session, session.ready.isCompleted, account.get())
         }
@@ -538,16 +580,14 @@ class DashX {
             synchronized(identityLock) {
                 val current = account.get()
                 alreadyConfigured = configured
-                alreadyResolved = current.storageResolved
+                alreadyResolved = storageSession.ready.isCompleted
                 if (!alreadyConfigured) {
                     // Held back until the queue's file is attached, so an event queued meanwhile
                     // is sent after the saved ones, not before them.
                     EventQueue.shared().deferFlushUntilConfigured()
                     val startSnapshot = current.copy(
                         configureGeneration = current.configureGeneration + 1,
-                        storageResolved = false,
-                        storageTokenEligible = true,
-                        tokenPendingFromStorage = false
+                        storage = StorageState.LOADING_UNTOUCHED
                     )
                     account.set(startSnapshot)
                     val newSession = StorageSession(
@@ -582,9 +622,9 @@ class DashX {
             if (alreadyConfigured) {
                 // A repeated configure() keeps the load it already has: starting another would drop
                 // what the host set meanwhile, and waking realtime would bounce a live socket.
+                // While that load is still running there is nothing to do: it flushes as it ends.
                 if (alreadyResolved) {
                     coroutineScope.launch {
-                        // The account is published as resolved a little before the load completes.
                         val loaded = session.ready.await()
                         session.eventQueueAttached.await()
                         getAdvertisingInfo(appContext)
@@ -597,18 +637,16 @@ class DashX {
             }
         }
 
-        /**
-         * Loads the stored identity on the storage lane and publishes it, unless the host set one
-         * while it was loading. Operations called meanwhile wait on [StorageSession.ready].
-         */
-        private fun loadFromStorage(appContext: Context, startSnapshot: AccountSnapshot, session: StorageSession) {
-            var loaded = LoadedStorage(null, startSnapshot.anonymousUid, hadIdentityToken = false)
-            var publishedForThisSession = false
-            var shouldWakeRealtime = false
-            var restoredTokenForDeferredProvider = false
-            var deferredProviderTarget: TokenLoadTarget? = null
-            var pendingTerminations: List<() -> Unit> = emptyList()
-            var storageWasRead = false
+        /** What the load read; when storage could not be read, the account the load began with. */
+        private class StoredIdentity(
+            /** Null when storage could not be read. */
+            val prefs: SharedPreferences?,
+            val uid: String?,
+            val anonymousUid: String?,
+            val token: String?
+        )
+
+        private fun readStoredIdentity(appContext: Context, startSnapshot: AccountSnapshot): StoredIdentity =
             try {
                 // Before the Keystore, so a logout made while it stalls finds the marker's file open.
                 val earlierLogout = runCatching { LogoutMarker.readEarlier(appContext) }
@@ -638,35 +676,49 @@ class DashX {
                     runCatching { saveEarlierLogout(appContext, prefs, earlierLogout, storedAnon, openedEncrypted) }
                         .onFailure { DashXLog.e(tag, "Failed to save the earlier logout: ${it.message}") }
                 }
+                StoredIdentity(prefs, storedUid, storedAnon, storedToken)
+            } catch (t: Throwable) {
+                DashXLog.e(tag, "Failed to load persisted state: ${t.message}")
+                // Storage could not be read: the SDK still runs. Work called before the host set an
+                // identity belongs to the account the load began with, not to one the host has
+                // signed in or reset to since, and a provider registered meanwhile is still asked.
+                StoredIdentity(null, startSnapshot.uid, startSnapshot.anonymousUid, startSnapshot.identityToken)
+            }
 
-                // Decided before the merge, so an event tracked before a reset() during the load
-                // keeps the anonymous uid it was tracked under, not the one reset() rotated to.
-                val initialAnonymousUid = storedAnon?.takeIf { it.isNotEmpty() }
-                    ?: startSnapshot.anonymousUid
-                    ?: generateAccountAnonymousUid()
-                loaded = LoadedStorage(
-                    uid = storedUid,
-                    anonymousUid = initialAnonymousUid,
-                    hadIdentityToken = storedToken != null
-                )
-                storageWasRead = true
-
+        /**
+         * Loads the stored identity on the storage lane and publishes it, unless the host set one
+         * while it was loading. Operations called meanwhile wait on [StorageSession.ready].
+         */
+        private fun loadFromStorage(appContext: Context, startSnapshot: AccountSnapshot, session: StorageSession) {
+            val stored = readStoredIdentity(appContext, startSnapshot)
+            val storedUid = stored.uid
+            val storedToken = stored.token
+            // Decided before the merge, so an event tracked before a reset() during the load
+            // keeps the anonymous uid it was tracked under, not the one reset() rotated to.
+            val initialAnonymousUid = stored.anonymousUid?.takeIf { it.isNotEmpty() }
+                ?: startSnapshot.anonymousUid?.takeIf { it.isNotEmpty() }
+                ?: generateAccountAnonymousUid()
+            val loaded = LoadedStorage(
+                uid = storedUid,
+                anonymousUid = initialAnonymousUid,
+                hadIdentityToken = storedToken != null
+            )
+            var publishedForThisSession = false
+            var shouldWakeRealtime = false
+            var restoredTokenForDeferredProvider = false
+            var deferredProviderTarget: TokenLoadTarget? = null
+            try {
                 var needPersistInitialAnon = false
-                var applied = false
+                var pendingTerminations: List<() -> Unit> = emptyList()
 
-                val postResolve = synchronized(identityLock) {
+                synchronized(identityLock) {
                     val current = account.get()
-                    if (current.configureGeneration != session.configureGeneration) {
-                        applied = false
-                        return@synchronized current
-                    }
-                    applied = true
+                    if (current.configureGeneration != session.configureGeneration) return@synchronized
                     val keepIdentity = current.identityRevision != session.initIdentityRevision
                     val keepAnon = current.anonymousUidRevision != session.initAnonymousUidRevision
 
                     val restoredSameUserToken =
                         keepIdentity &&
-                            current.storageTokenEligible &&
                             current.tokenPendingFromStorage &&
                             current.uid != null &&
                             current.uid == storedUid &&
@@ -682,14 +734,9 @@ class DashX {
                     val nextAnon = if (keepAnon) {
                         current.anonymousUid
                     } else {
-                        if (storedAnon.isNullOrEmpty()) needPersistInitialAnon = true
+                        if (stored.anonymousUid.isNullOrEmpty()) needPersistInitialAnon = true
                         initialAnonymousUid
                     }
-                    // A signed-in account was stored, and the host has since signed in as someone
-                    // else or logged out, even if the same user is back.
-                    val storedUserLeft = keepIdentity && storedUid != null &&
-                        (current.uid != storedUid ||
-                            current.unresolvedLogoutRevision != startSnapshot.unresolvedLogoutRevision)
                     // A provider registered during this load waited for the stored token. One kept
                     // from before a shutdown() was never asked either when that load was cut short.
                     val deferredProviderCheck =
@@ -699,7 +746,7 @@ class DashX {
                     // Before the account is published as resolved, so realtimeUrl() cannot hand out
                     // the new user's URL while a lease opened for the stored user is still
                     // subscribed. A lease opened from here on already sees the changed identity.
-                    if (storedUserLeft) {
+                    if (storedUserLeft(session, startSnapshot, current, storedUid)) {
                         pendingTerminations = com.dashx.android.chat.ChatCoordinator.detachUnresolvedLeases()
                     }
 
@@ -707,11 +754,11 @@ class DashX {
                         uid = nextUid,
                         anonymousUid = nextAnon,
                         identityToken = nextToken,
-                        storageResolved = true,
-                        storageTokenEligible = false,
-                        tokenPendingFromStorage = false
+                        storage = StorageState.RESOLVED
                     )
                     account.set(updated)
+                    publishedForThisSession = true
+                    shouldWakeRealtime = updated.identityToken != null
 
                     val providerAtResolve = boundProvider
                     val providerOwnsAccount = providerAtResolve != null && providerAtResolve.uid == updated.uid
@@ -723,22 +770,21 @@ class DashX {
                         )
                     }
                     restoredTokenForDeferredProvider = restoredSameUserToken && providerOwnsAccount
-                    updated
                 }
 
                 pendingTerminations.forEach { it() }
 
-                publishedForThisSession = applied
-                if (applied) {
-                    if (needPersistInitialAnon &&
-                        prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID).isNullOrEmpty()
-                    ) {
-                        prefs.edit()
-                            .putString(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID, initialAnonymousUid)
-                            .apply()
+                if (publishedForThisSession) {
+                    val prefs = stored.prefs
+                    if (needPersistInitialAnon && prefs != null) {
+                        runCatching {
+                            if (prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID).isNullOrEmpty()) {
+                                prefs.edit()
+                                    .putString(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID, initialAnonymousUid)
+                                    .apply()
+                            }
+                        }.onFailure { DashXLog.e(tag, "Failed to save the anonymous uid: ${it.message}") }
                     }
-
-                    shouldWakeRealtime = postResolve.identityToken != null
 
                     if (account.get().configureGeneration == session.configureGeneration) {
                         runCatching { SystemContext.detectLibraryInfo() }
@@ -746,52 +792,23 @@ class DashX {
                     }
                 }
             } catch (t: Throwable) {
-                DashXLog.e(tag, "Failed to load persisted state: ${t.message}")
-                // Storage could not be read: the SDK still runs, on a fresh anonymous uid, and a
-                // provider registered meanwhile is still asked for its token.
-                if (!storageWasRead) {
-                    // Work called before the host set an identity belongs to the account the load
-                    // began with, not to one the host has signed in or reset to since.
-                    loaded = LoadedStorage(
-                        uid = startSnapshot.uid,
-                        anonymousUid = startSnapshot.anonymousUid?.takeIf { it.isNotEmpty() }
-                            ?: generateAccountAnonymousUid(),
-                        hadIdentityToken = startSnapshot.identityToken != null
-                    )
-                }
+                DashXLog.e(tag, "Failed to publish the stored identity: ${t.message}")
+                // Whatever failed, the account does not stay unresolved: realtime and the chat
+                // leases wait on it.
                 synchronized(identityLock) {
                     val current = account.get()
                     if (current.configureGeneration == session.configureGeneration) {
-                        publishedForThisSession = true
-                        // An anonymous uid reset() has rotated to since stays; only a missing one is filled in.
-                        val fallbackAnon = current.anonymousUid?.takeIf { it.isNotEmpty() }
-                            ?: loaded.anonymousUid
-                            ?: generateAccountAnonymousUid()
-                        val updated = current.copy(
-                            anonymousUid = fallbackAnon,
-                            storageResolved = true,
-                            storageTokenEligible = false,
-                            tokenPendingFromStorage = false
-                        )
-                        account.set(updated)
-                        val providerAtResolve = boundProvider
-                        if ((current.tokenPendingFromStorage ||
-                                current.identityRevision == session.initIdentityRevision) &&
-                            updated.identityToken == null &&
-                            providerAtResolve != null &&
-                            providerAtResolve.uid == updated.uid
-                        ) {
-                            deferredProviderTarget = TokenLoadTarget(
-                                providerAtResolve,
-                                updated.sessionGeneration,
-                                updated.tokenEpoch
+                        if (!current.storageResolved) {
+                            account.set(
+                                current.copy(
+                                    anonymousUid = current.anonymousUid?.takeIf { it.isNotEmpty() } ?: initialAnonymousUid,
+                                    storage = StorageState.RESOLVED
+                                )
                             )
                         }
-                        shouldWakeRealtime = updated.identityToken != null
+                        publishedForThisSession = true
+                        shouldWakeRealtime = account.get().identityToken != null
                     }
-                }
-                if (account.get().configureGeneration == session.configureGeneration) {
-                    runCatching { SystemContext.detectLibraryInfo() }
                 }
             } finally {
                 session.ready.complete(loaded)
@@ -1315,8 +1332,7 @@ class DashX {
                     sessionGeneration = current.sessionGeneration + if (isSwitch) 1 else 0,
                     tokenEpoch = current.tokenEpoch + 1,
                     identityRevision = current.identityRevision + 1,
-                    storageTokenEligible = awaitsStoredToken,
-                    tokenPendingFromStorage = awaitsStoredToken,
+                    storage = if (awaitsStoredToken) StorageState.LOADING_PENDING_TOKEN else current.storage.overridden(),
                     unresolvedLogoutRevision = current.unresolvedLogoutRevision + if (isUnresolvedLogout) 1 else 0
                 )
                 account.set(next)
@@ -1354,8 +1370,7 @@ class DashX {
                     identityToken = null,
                     tokenEpoch = current.tokenEpoch + 1,
                     identityRevision = current.identityRevision + 1,
-                    storageTokenEligible = false,
-                    tokenPendingFromStorage = false
+                    storage = current.storage.overridden()
                 )
                 account.set(updated)
                 saveToStorage(updated)
@@ -1394,7 +1409,7 @@ class DashX {
                             uid = uid,
                             identityToken = null,
                             identityRevision = current.identityRevision + 1,
-                            tokenPendingFromStorage = true
+                            storage = StorageState.LOADING_PENDING_TOKEN
                         )
                         account.set(next)
                         toSave = next
@@ -1415,8 +1430,7 @@ class DashX {
                             identityToken = if (isSameUid) current.identityToken else null,
                             sessionGeneration = current.sessionGeneration + if (isSwitch) 1 else 0,
                             identityRevision = current.identityRevision + 1,
-                            storageTokenEligible = false,
-                            tokenPendingFromStorage = false
+                            storage = current.storage.overridden()
                         )
                         account.set(next)
                         if (!isSameUid) toSave = next
@@ -1581,8 +1595,7 @@ class DashX {
                             installed = current.copy(
                                 identityToken = token,
                                 identityRevision = current.identityRevision + 1,
-                                storageTokenEligible = false,
-                                tokenPendingFromStorage = false
+                                storage = current.storage.overridden()
                             ).also {
                                 account.set(it)
                                 saveToStorage(it)
@@ -1697,8 +1710,7 @@ class DashX {
                     sessionGeneration = current.sessionGeneration + 1,
                     identityRevision = current.identityRevision + 1,
                     anonymousUidRevision = current.anonymousUidRevision + 1,
-                    storageTokenEligible = false,
-                    tokenPendingFromStorage = false
+                    storage = current.storage.overridden()
                 )
                 account.set(updated)
                 saveToStorage(updated, clearSubscription = true)
@@ -1728,9 +1740,7 @@ class DashX {
                 account.set(
                     current.copy(
                         configureGeneration = current.configureGeneration + 1,
-                        storageResolved = true,
-                        storageTokenEligible = false,
-                        tokenPendingFromStorage = false
+                        storage = StorageState.RESOLVED
                     )
                 )
                 endedStorageSession = storageSession
@@ -2727,13 +2737,7 @@ class DashX {
                     val now = account.get()
                     val switchedOwner =
                         now.sessionGeneration != callSnapshot.sessionGeneration ||
-                            (loaded != null && loaded.uid != null &&
-                                now.unresolvedLogoutRevision != callSnapshot.unresolvedLogoutRevision) ||
-                            (loaded != null &&
-                                callSnapshot.identityRevision == session.initIdentityRevision &&
-                                now.identityRevision != session.initIdentityRevision &&
-                                loaded.uid != null &&
-                                now.uid != loaded.uid)
+                            (loaded != null && storedUserLeft(session, callSnapshot, now, loaded.uid))
                     if (switchedOwner) return@launch
 
                     val sharedPrefs = getDashXSharedPreferences(ctx)

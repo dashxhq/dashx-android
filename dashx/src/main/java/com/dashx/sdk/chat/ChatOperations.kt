@@ -44,9 +44,7 @@ private fun requireTokenAndStart(
     stillValid: () -> Boolean = { true },
     start: (generation: Long) -> Job
 ): Job {
-    val session = DashX.currentStorageSession()
-    val wasReady = session.ready.isCompleted
-    val callSnapshot = DashX.account.get()
+    val (session, wasReady, callSnapshot) = DashX.captureCall()
     // Nothing to wait for either once the stored token can no longer be restored for this call,
     // after a logout or reset during the load: whoever signs in next is not who called.
     val nothingToRestore = callSnapshot.identityToken == null && !callSnapshot.storageTokenEligible
@@ -58,16 +56,14 @@ private fun requireTokenAndStart(
     return DashX.launchAfterStorageReady(session) { loaded ->
         val now = DashX.account.get()
         val calledBeforeExplicitIdentity = callSnapshot.identityRevision == session.initIdentityRevision
-        // A logout made while storage was loading ends the stored user's work, even when the
-        // same user has signed in again since; on an anonymous account there was nothing to end.
-        val loggedOutSinceCall = loaded.uid != null &&
-            now.unresolvedLogoutRevision != callSnapshot.unresolvedLogoutRevision
+        // Also when nothing was stored and the host has signed in since: whoever that is did
+        // not make this call, which had no token to run under.
         val switchedAfterCall =
             now.sessionGeneration != callSnapshot.sessionGeneration ||
-                loggedOutSinceCall ||
+                DashX.storedUserLeft(session, callSnapshot, now, loaded.uid) ||
                 (calledBeforeExplicitIdentity &&
                     now.identityRevision != session.initIdentityRevision &&
-                    (loaded.uid == null || now.uid != loaded.uid))
+                    loaded.uid == null)
         when {
             // Before the missing-token case: an ended lease reports its end, whoever is signed in now.
             !stillValid() -> sessionEndedJob(onError)
