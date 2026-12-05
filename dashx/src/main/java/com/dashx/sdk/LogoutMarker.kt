@@ -13,6 +13,10 @@ import android.content.SharedPreferences
  * copied into the encrypted file once it opens again. A copy brings over what is saved but not
  * what was removed, so a logout saved there leaves the marker standing for the encrypted file. A
  * sign-in saved there settles it: the copy carries the new account over.
+ *
+ * Best effort: the marker is written with apply(), so that a logout does not wait for the marker
+ * write to finish on the caller's thread. A process that ends before that write lands, with the logout's save still
+ * queued, loads the logged-out account again on the next launch.
  */
 internal object LogoutMarker {
     private const val FILE = "com.dashx.android.pending_logout"

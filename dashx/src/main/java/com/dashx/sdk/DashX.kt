@@ -199,6 +199,23 @@ class DashX {
             block(session.ready.await())
         }
 
+        /** What an operation is called under: the storage session, whether it had loaded, and the account. */
+        private data class CallContext(
+            val session: StorageSession,
+            val wasReady: Boolean,
+            val snapshot: AccountSnapshot
+        )
+
+        /**
+         * Taken in one step under [identityLock], which configure() and shutdown() replace the
+         * session and its account under, so a call never pairs one session with another's account.
+         * Not for callers that may hold a conversation session's lock, which is taken after this one.
+         */
+        private fun captureCall(): CallContext = synchronized(identityLock) {
+            val session = storageSession
+            CallContext(session, session.ready.isCompleted, account.get())
+        }
+
         /**
          * The identity an operation was called under. One called while storage was loading, before
          * the host set an identity, belongs to the stored identity the load then found.
@@ -879,10 +896,9 @@ class DashX {
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     DashXLog.e(tag, "Failed to configure event queue: ${t.message}")
-                } finally {
-                    session.eventQueueAttached.complete(Unit)
                 }
             }
+            // On every completion, a cancellation before the coroutine started included.
             job.invokeOnCompletion { session.eventQueueAttached.complete(Unit) }
         }
 
@@ -1191,9 +1207,7 @@ class DashX {
 
             // Copied on the caller's thread: when storage is still loading the request is built later.
             val attributes = HashMap(options)
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val snapshot = account.get()
+            val (session, wasReady, snapshot) = captureCall()
 
             fun send(accountUid: String?, accountAnonymousUid: String?): Job {
                 val uid = if (attributes.containsKey(UserAttributes.UID)) {
@@ -1907,9 +1921,7 @@ class DashX {
          * the stored uid is not known before.
          */
         private fun withAccountUid(onError: (DashXError) -> Unit, block: (String) -> Unit) {
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val snapshot = account.get()
+            val (session, wasReady, snapshot) = captureCall()
             if (wasReady) {
                 val uid = snapshot.uid ?: run {
                     coroutineScope.launch(callbackDispatcher) { onError(DashXError.NotIdentified()) }
@@ -2141,9 +2153,7 @@ class DashX {
             // Captured on the caller's thread so a setIdentity() or reset() right after track()
             // does not change whose event this is, and the event keeps the time track() was called.
             // While storage is still loading, that is the stored identity, known once it has loaded.
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val snapshot = account.get()
+            val (session, wasReady, snapshot) = captureCall()
             val properties = data?.toMap()
             val campaign = if (campaignSnapshot != null) campaignSnapshot.campaign else campaignSession.touch(occurredAt)
 
@@ -2263,9 +2273,7 @@ class DashX {
             // Taken now too, as the web SDK takes an event's campaign when the event is tracked.
             val campaign = CampaignSnapshot(campaignSession.touch(startedAt))
             // And the account, as track() takes it: one signed in during the load does not own this launch.
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val callSnapshot = account.get()
+            val (session, wasReady, callSnapshot) = captureCall()
             coroutineScope.launch {
                 // The stored build is read once the storage lane has opened the preferences,
                 // rather than by opening them from here alongside it.
@@ -2626,9 +2634,7 @@ class DashX {
 
             // Taken now, not when Firebase answers: an unsubscribe, reset() or account switch
             // made while the token is fetched drops this subscribe instead of being undone by it.
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val callSnapshot = account.get()
+            val (session, wasReady, callSnapshot) = captureCall()
             val callGen = subscribeGeneration.get()
             fun requestTokenAndSubscribe() {
                 try {
@@ -2671,17 +2677,13 @@ class DashX {
                 return
             }
 
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val callSnapshot = account.get()
+            val (session, wasReady, callSnapshot) = captureCall()
             subscribeInternal(token, session, wasReady, callSnapshot, subscribeGeneration.get())
         }
 
         /** A rotated FCM token: re-subscribes an identified account, as [subscribe] does. */
         internal fun onNewPushToken(token: String) {
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val callSnapshot = account.get()
+            val (session, wasReady, callSnapshot) = captureCall()
             val callGen = subscribeGeneration.get()
             if (wasReady) {
                 if (callSnapshot.uid != null) subscribeInternal(token, session, true, callSnapshot, callGen)
@@ -3116,9 +3118,7 @@ class DashX {
                 return
             }
 
-            val session = storageSession
-            val wasReady = session.ready.isCompleted
-            val callSnapshot = account.get()
+            val (session, wasReady, callSnapshot) = captureCall()
             val flightId = unsubscribeFlightId.incrementAndGet()
             val deletionDone = CompletableDeferred<Unit>()
             // One step under the lock: a subscribe is either already counted in the deferred

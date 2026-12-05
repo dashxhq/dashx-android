@@ -193,7 +193,9 @@ internal interface ChatSessionBackend {
         content: JsonObject,
         clientMessageId: String,
         onSuccess: (ChatMessage) -> Unit,
-        onError: (DashXError) -> Unit
+        onError: (DashXError) -> Unit,
+        /** Whether the lease sending this is still live when the request is about to start. */
+        stillValid: () -> Boolean
     )
     fun markRead(
         identityId: String,
@@ -233,7 +235,8 @@ internal object DashXChatSessionBackend : ChatSessionBackend {
         content: JsonObject,
         clientMessageId: String,
         onSuccess: (ChatMessage) -> Unit,
-        onError: (DashXError) -> Unit
+        onError: (DashXError) -> Unit,
+        stillValid: () -> Boolean
     ) {
         DashX.sendInAppChatMessageJob(
             conversationId = conversationId,
@@ -241,7 +244,8 @@ internal object DashXChatSessionBackend : ChatSessionBackend {
             content = content,
             clientMessageId = clientMessageId,
             onSuccess = { result -> onSuccess(ChatMessage.from(result.chatMessageFragment)) },
-            onError = onError
+            onError = onError,
+            stillValid = stillValid
         )
     }
 
@@ -1012,7 +1016,8 @@ internal class ConversationSession(
             val clientMessageId = UUID.randomUUID().toString()
             // A retained screen must not post into a conversation its lease or identity has left:
             // the request would carry the next identity's token.
-            if (closed.get() || terminated || !canSend()) {
+            fun ended() = closed.get() || terminated || !canSend()
+            if (ended()) {
                 DashX.launchCallback { runCatching { onError(DashXError.SessionEnded()) } }
                 return clientMessageId
             }
@@ -1031,7 +1036,10 @@ internal class ConversationSession(
                     scope.launch(syncLane) { mergeLive(message) }
                     onSuccess(message)
                 },
-                onError = onError
+                onError = onError,
+                // Checked again as the request starts: a send made while configure() was loading
+                // the stored identity waits for the load, which may end this lease meanwhile.
+                stillValid = { !ended() }
             )
             return clientMessageId
         }

@@ -23,6 +23,9 @@ private fun notIdentifiedJob(onError: (DashXError) -> Unit): Job =
         runCatching { onError(DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE)) }
     }
 
+private fun sessionEndedJob(onError: (DashXError) -> Unit): Job =
+    DashX.launchCallback { runCatching { onError(DashXError.SessionEnded()) } }
+
 private const val NOT_IDENTIFIED_MESSAGE =
     "Identity token is not set. Call setIdentity(uid, token) or setIdentityTokenProvider() first."
 
@@ -35,7 +38,12 @@ private const val NOT_IDENTIFIED_MESSAGE =
  * [start] is given the identity session the operation was called under, for [sessionBound]: the
  * session current when the wait ends may already be the next user's.
  */
-private fun requireTokenAndStart(onError: (DashXError) -> Unit, start: (generation: Long) -> Job): Job {
+private fun requireTokenAndStart(
+    onError: (DashXError) -> Unit,
+    /** Checked last, as the operation is about to start: false ends it with [DashXError.SessionEnded]. */
+    stillValid: () -> Boolean = { true },
+    start: (generation: Long) -> Job
+): Job {
     val session = DashX.currentStorageSession()
     val wasReady = session.ready.isCompleted
     val callSnapshot = DashX.account.get()
@@ -43,6 +51,7 @@ private fun requireTokenAndStart(onError: (DashXError) -> Unit, start: (generati
     // after a logout or reset during the load: whoever signs in next is not who called.
     val nothingToRestore = callSnapshot.identityToken == null && !callSnapshot.storageTokenEligible
     if (wasReady || nothingToRestore) {
+        if (!stillValid()) return sessionEndedJob(onError)
         if (callSnapshot.identityToken == null) return notIdentifiedJob(onError)
         return start(callSnapshot.sessionGeneration)
     }
@@ -60,6 +69,8 @@ private fun requireTokenAndStart(onError: (DashXError) -> Unit, start: (generati
                     now.identityRevision != session.initIdentityRevision &&
                     (loaded.uid == null || now.uid != loaded.uid))
         when {
+            // Before the missing-token case: an ended lease reports its end, whoever is signed in now.
+            !stillValid() -> sessionEndedJob(onError)
             switchedAfterCall -> {
                 val nothingWasStored = calledBeforeExplicitIdentity && loaded.uid == null && !loaded.hadIdentityToken
                 val error = if (nothingWasStored) DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE) else DashXError.SessionEnded()
@@ -119,7 +130,9 @@ internal fun DashX.Companion.sendInAppChatMessageJob(
     content: JsonObject,
     clientMessageId: String,
     onSuccess: (result: SendInAppChatMessageMutation.SendInAppChatMessage) -> Unit,
-    onError: (error: DashXError) -> Unit
+    onError: (error: DashXError) -> Unit,
+    /** For a send made through a lease: whether that lease is still live as the request starts. */
+    stillValid: () -> Boolean = { true }
 ): Job {
     val mutation = SendInAppChatMessageMutation(
         conversationId = conversationId,
@@ -127,7 +140,7 @@ internal fun DashX.Companion.sendInAppChatMessageJob(
         content = content,
         clientMessageId = clientMessageId
     )
-    return requireTokenAndStart(onError) { generation ->
+    return requireTokenAndStart(onError, stillValid) { generation ->
         sessionBound(onSuccess, onError, generation) { ok, err ->
             executeMutation(mutation, err, expectedSessionGeneration = generation) { result ->
                 result.data?.sendInAppChatMessage?.let(ok)

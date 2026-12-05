@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -1530,6 +1531,56 @@ class ConfigureAsyncStorageTest {
         delivered.forEach { state ->
             assertTrue("got $state", state is ConversationState.Error && state.cause is DashXError.SessionEnded)
         }
+    }
+
+    @Test
+    fun aSendThroughALeaseOpenedForTheStoredUser_afterAnotherUserSignedIn_endsWithoutReachingTheServer() {
+        store("A", "anon-A", "tokenA")
+        UnansweringServer().use { server ->
+            val error = AtomicReference<DashXError?>(null)
+            configure(baseURI = server.url)
+            val storedUsersLease = ChatCoordinator.open(ChatSessionKey("identity", "conversation"))
+            DashX.setIdentity("B", "tokB")
+
+            storedUsersLease.sendMessage(JsonObject(emptyMap()), onSuccess = {}, onError = { error.set(it) })
+            releaseStorage()
+
+            awaitUntil("the refusal") { error.get() != null }
+            assertTrue("got ${error.get()}", error.get() is DashXError.SessionEnded)
+            assertFalse("nothing was sent", server.connected.await(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test
+    fun aSendMadeBeforeSignIn_duringTheLoad_isNotDeliveredAsTheUserWhoSignsInLater() {
+        UnansweringServer().use { server ->
+            val error = AtomicReference<DashXError?>(null)
+            configure(baseURI = server.url)
+            val lease = ChatCoordinator.open(ChatSessionKey("identity", "conversation"))
+
+            lease.sendMessage(JsonObject(emptyMap()), onSuccess = {}, onError = { error.set(it) })
+            DashX.setIdentity("B", "tokB")
+            releaseStorage()
+
+            awaitUntil("the refusal") { error.get() != null }
+            assertTrue("got ${error.get()}", error.get() is DashXError.NotIdentified)
+            assertFalse("nothing was sent", server.connected.await(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test
+    fun aSendThroughALeaseTheLoadEnded_reportsItsEnd_evenWhenTheNewAccountHasNoToken() {
+        store("A", "anon-A", "tokenA")
+        val error = AtomicReference<DashXError?>(null)
+        configure()
+        val storedUsersLease = ChatCoordinator.open(ChatSessionKey("identity", "conversation"))
+        DashX.setIdentity("B", null)
+
+        storedUsersLease.sendMessage(JsonObject(emptyMap()), onSuccess = {}, onError = { error.set(it) })
+        releaseStorage()
+
+        awaitUntil("the refusal") { error.get() != null }
+        assertTrue("got ${error.get()}", error.get() is DashXError.SessionEnded)
     }
 
     // ---- a request bound to an identity session ----
