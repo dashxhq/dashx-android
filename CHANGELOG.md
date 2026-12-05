@@ -7,7 +7,8 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 ### Added
 
 - **Recovery of an interrupted logout.** On the next launch, DashX can recover a logout interrupted
-  before its identity write completed, so the logged-out account is not loaded again.
+  before its identity write completed, so the logged-out account is not loaded again. For an
+  interrupted `reset()` it also deletes the Firebase token and unsubscribes it, best effort.
 
 ### Changed
 
@@ -39,6 +40,8 @@ All notable changes to `dashx-android` are documented in this file. Format loose
   up the previous account's token** once encrypted storage opens again.
 - **Notification delivered, opened and dismissed statuses reported while the stored identity is
   still loading are saved and sent once it has loaded**, rather than held only in memory.
+- **`subscribe()` after switching accounts with `setIdentity()` now registers the new account**,
+  where the same FCM token recorded for the previous account used to make it a no-op.
 - **A token provider registered just as another one's load starts is now asked for its token**,
   instead of the connection staying in `Connecting`.
 

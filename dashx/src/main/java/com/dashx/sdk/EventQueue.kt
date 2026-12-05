@@ -276,7 +276,8 @@ class EventQueue private constructor() {
                 } else {
                     fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 false
             }
 

@@ -25,6 +25,7 @@ import com.dashx.android.utils.PermissionUtils
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_ACCOUNT_UID
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_DEVICE_TOKEN
+import com.dashx.android.utils.SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION
 import com.dashx.android.utils.SHARED_PREFERENCES_KEY_IDENTITY_TOKEN
@@ -1836,6 +1837,121 @@ class ConfigureAsyncStorageTest {
         awaitUntil("the subscribe") { subscribes.isNotEmpty() }
         assertEquals("old", subscribes[0].input.value)
         assertEquals("B", subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun aResetAnEarlierProcessDidNotFinish_deletesTheFirebaseToken_andUnsubscribesItForItsAccount() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(clearSubscription = true)
+        val deleted = AtomicBoolean(false)
+        acceptPushSubscriptions(deleteFirebaseToken = { deleted.set(true); null })
+        configure()
+        releaseStorage()
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertTrue("the Firebase token is deleted", deleted.get())
+        assertEquals(
+            listOf(Triple("old", "A", "anon-A")),
+            unsubscribes.map { Triple(it.input.value, it.input.accountUid.getOrNull(), it.input.accountAnonymousUid.getOrNull()) }
+        )
+    }
+
+    @Test
+    fun aResetAnEarlierProcessDidNotFinish_unsubscribesForTheAccountTheTokenWasSubscribedFor() {
+        store("B", "anon-B", "tokenB")
+        storeDeviceToken("old")
+        identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID] = "A"
+        markEarlierLogout(clearSubscription = true)
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals(listOf("old" to "A"), unsubscribes.map { it.input.value to it.input.accountUid.getOrNull() })
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID])
+    }
+
+    @Test
+    fun aShutdownDuringTheRecoveryOfAReset_stillDeletesTheFirebaseToken_butSendsNoUnsubscribe() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(clearSubscription = true)
+        val deleting = CountDownLatch(1)
+        val deleted = CompletableDeferred<Unit>()
+        acceptPushSubscriptions(deleteFirebaseToken = {
+            deleting.countDown()
+            deleted.await()
+            null
+        })
+        configure()
+        releaseStorage()
+        assertTrue(deleting.await(5, TimeUnit.SECONDS))
+
+        DashX.shutdown()
+        deleted.complete(Unit)
+        settleSubscribes()
+
+        assertTrue(unsubscribes.isEmpty())
+    }
+
+    @Test
+    fun aSubscribeDuringTheLoad_waitsForTheResetAnEarlierProcessDidNotFinish_andSendsTheNewToken() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        markEarlierLogout(clearSubscription = true)
+        val deleted = AtomicBoolean(false)
+        val unsubscribedFirst = AtomicReference<Boolean?>(null)
+        acceptPushSubscriptions(
+            deleteFirebaseToken = { deleted.set(true); null },
+            firebaseToken = { if (deleted.get()) "new" else "old" },
+            beforeSubscribeIsAnswered = { unsubscribedFirst.compareAndSet(null, unsubscribes.isNotEmpty()) }
+        )
+        configure()
+
+        DashX.subscribe()
+        releaseStorage()
+
+        awaitUntil("the subscribe") { subscribes.isNotEmpty() }
+        assertEquals(listOf("new"), subscribes.map { it.input.value }.distinct())
+        assertEquals("the old token is unsubscribed first", true, unsubscribedFirst.get())
+    }
+
+    @Test
+    fun aTokenRecordedForOneAccount_isSubscribedAgainForTheAccountSwitchedToWithoutAReset() {
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+        DashX.setIdentity("A", "tokA")
+        DashX.subscribe("fcm")
+        awaitUntil("A's subscribe") { subscribes.any { it.input.accountUid.getOrNull() == "A" } }
+        awaitUntil("the recorded token") { identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] == "fcm" }
+
+        DashX.setIdentity("B", "tokB")
+        DashX.subscribe("fcm")
+
+        awaitUntil("B's subscribe") { subscribes.any { it.input.accountUid.getOrNull() == "B" } }
+        assertEquals("fcm", subscribes.last { it.input.accountUid.getOrNull() == "B" }.input.value)
+    }
+
+    @Test
+    fun aProviderLoadCutShortByShutdown_isNotJoinedByTheNextConfigure() {
+        val calls = AtomicInteger(0)
+        val provider = DashXTokenProvider { _, callback ->
+            // The first load never answers; shutdown() cancels it.
+            if (calls.incrementAndGet() > 1) callback.onToken("tokA")
+        }
+        configure()
+        releaseStorage()
+        DashX.setIdentityTokenProvider("A", provider)
+        awaitUntil("the first load") { calls.get() == 1 }
+        drainStorageLane()
+
+        DashX.shutdown()
+        configure()
+
+        awaitUntil("the provider's token") { DashX.getIdentityToken() == "tokA" }
+        assertEquals(2, calls.get())
     }
 
     @Test
