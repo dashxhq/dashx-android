@@ -37,6 +37,10 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 - **Eliminated duplicate advertising-info fetches at startup** in `SystemContext.configure()`.
 - **An account saved without an identity token while the Keystore was unavailable no longer picks
   up the previous account's token** once encrypted storage opens again.
+- **Notification delivered, opened and dismissed statuses reported while the stored identity is
+  still loading are saved and sent once it has loaded**, rather than held only in memory.
+- **A token provider registered just as another one's load starts is now asked for its token**,
+  instead of the connection staying in `Connecting`.
 
 ## [1.7.0] — 2026-12-01
 

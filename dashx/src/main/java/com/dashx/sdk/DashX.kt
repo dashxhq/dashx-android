@@ -127,7 +127,8 @@ class DashX {
         internal data class LoadedStorage(
             val uid: String?,
             val anonymousUid: String?,
-            val identityToken: String?
+            /** Whether a token was stored; the token itself is not kept past the load. */
+            val hadIdentityToken: Boolean
         )
 
         /** One configure()'s storage load: [ready] completes once the stored identity is published. */
@@ -144,7 +145,7 @@ class DashX {
             configureGeneration = 0L,
             initIdentityRevision = 0L,
             initAnonymousUidRevision = 0L,
-            ready = CompletableDeferred(LoadedStorage(null, null, null))
+            ready = CompletableDeferred(LoadedStorage(null, null, hadIdentityToken = false))
         )
 
         internal val account = AtomicReference(AccountSnapshot(null, null, null, 0L))
@@ -584,7 +585,7 @@ class DashX {
          * while it was loading. Operations called meanwhile wait on [StorageSession.ready].
          */
         private fun loadFromStorage(appContext: Context, startSnapshot: AccountSnapshot, session: StorageSession) {
-            var loaded = LoadedStorage(null, startSnapshot.anonymousUid, null)
+            var loaded = LoadedStorage(null, startSnapshot.anonymousUid, hadIdentityToken = false)
             var publishedForThisSession = false
             var shouldWakeRealtime = false
             var restoredTokenForDeferredProvider = false
@@ -629,7 +630,7 @@ class DashX {
                 loaded = LoadedStorage(
                     uid = storedUid,
                     anonymousUid = initialAnonymousUid,
-                    identityToken = storedToken
+                    hadIdentityToken = storedToken != null
                 )
                 storageWasRead = true
 
@@ -672,11 +673,11 @@ class DashX {
                     val storedUserLeft = keepIdentity && storedUid != null &&
                         (current.uid != storedUid ||
                             current.unresolvedLogoutRevision != startSnapshot.unresolvedLogoutRevision)
+                    // A provider registered during this load waited for the stored token. One kept
+                    // from before a shutdown() was never asked either when that load was cut short.
                     val deferredProviderCheck =
-                        keepIdentity &&
-                            current.tokenPendingFromStorage &&
-                            !restoredSameUserToken &&
-                            nextToken == null
+                        nextToken == null &&
+                            (!keepIdentity || (current.tokenPendingFromStorage && !restoredSameUserToken))
 
                     // Before the account is published as resolved, so realtimeUrl() cannot hand out
                     // the new user's URL while a lease opened for the stored user is still
@@ -738,7 +739,7 @@ class DashX {
                         uid = startSnapshot.uid,
                         anonymousUid = startSnapshot.anonymousUid?.takeIf { it.isNotEmpty() }
                             ?: generateAccountAnonymousUid(),
-                        identityToken = startSnapshot.identityToken
+                        hadIdentityToken = startSnapshot.identityToken != null
                     )
                 }
                 synchronized(identityLock) {
@@ -757,7 +758,8 @@ class DashX {
                         )
                         account.set(updated)
                         val providerAtResolve = boundProvider
-                        if (current.tokenPendingFromStorage &&
+                        if ((current.tokenPendingFromStorage ||
+                                current.identityRevision == session.initIdentityRevision) &&
                             updated.identityToken == null &&
                             providerAtResolve != null &&
                             providerAtResolve.uid == updated.uid
@@ -786,12 +788,9 @@ class DashX {
             if (deferred != null) {
                 val now = account.get()
                 if (now.configureGeneration == session.configureGeneration &&
-                    now.sessionGeneration == deferred.sessionGeneration &&
-                    now.tokenEpoch == deferred.tokenEpoch &&
-                    now.identityToken == null &&
-                    boundProvider === deferred.provider
+                    tokenLoadStillWanted(deferred, forceRefresh = false)
                 ) {
-                    publishDirect(ConnectionState.Connecting)
+                    publishDirectIf(ConnectionState.Connecting) { tokenLoadStillWanted(deferred, forceRefresh = false) }
                     startOrJoinTokenLoad(forceRefresh = false, target = deferred)
                 } else if (now.identityToken != null) {
                     realtimeRuntime?.onIdentityChanged() ?: run {
@@ -1064,12 +1063,11 @@ class DashX {
         internal fun <D : Mutation.Data> executeMutation(
             mutation: Mutation<D>,
             onError: ((DashXError) -> Unit)? = null,
-            onFinally: (() -> Unit)? = null,
             /** The identity session the request must still be in when it is sent; see [authorize]. */
             expectedSessionGeneration: Long? = null,
             onSuccess: (ApolloResponse<D>) -> Unit
-        ): Job {
-            val job = coroutineScope.launch {
+        ): Job =
+            coroutineScope.launch {
                 val response: ApolloResponse<D>
                 try {
                     response = apolloClient.mutation(mutation).boundToSession(expectedSessionGeneration).execute()
@@ -1079,8 +1077,7 @@ class DashX {
                     // Non-cancellation failures surface as onError. Under
                     // shutdown's cancellation, withContext propagates
                     // CancellationException out and the documented "no
-                    // callbacks after cancel" contract holds; [onFinally]
-                    // still runs via [Job.invokeOnCompletion].
+                    // callbacks after cancel" contract holds.
                     val errorMsg = "Mutation execute failed: ${t.message ?: t::class.java.simpleName}"
                     DashXLog.e(tag, errorMsg)
                     withContext(callbackDispatcher) {
@@ -1096,32 +1093,15 @@ class DashX {
                     }
                 }
             }
-            // [onFinally] runs on every termination (including cancellation),
-            // giving subscribe-state callers a deterministic cleanup hook.
-            // Public callers without [onFinally] preserve the "no callbacks
-            // after shutdown" contract. Wrapped in try/catch per the
-            // [Job.invokeOnCompletion] no-throw contract.
-            onFinally?.let { hook ->
-                job.invokeOnCompletion {
-                    try {
-                        hook()
-                    } catch (e: Throwable) {
-                        DashXLog.e(tag, "onFinally hook threw: ${e.message}")
-                    }
-                }
-            }
-            return job
-        }
 
         internal fun <D : Query.Data> executeQuery(
             query: Query<D>,
             onError: ((DashXError) -> Unit)? = null,
-            onFinally: (() -> Unit)? = null,
             /** The identity session the request must still be in when it is sent; see [authorize]. */
             expectedSessionGeneration: Long? = null,
             onSuccess: (ApolloResponse<D>) -> Unit
-        ): Job {
-            val job = coroutineScope.launch {
+        ): Job =
+            coroutineScope.launch {
                 val response: ApolloResponse<D>
                 try {
                     response = apolloClient.query(query).boundToSession(expectedSessionGeneration).execute()
@@ -1143,17 +1123,6 @@ class DashX {
                     }
                 }
             }
-            onFinally?.let { hook ->
-                job.invokeOnCompletion {
-                    try {
-                        hook()
-                    } catch (e: Throwable) {
-                        DashXLog.e(tag, "onFinally hook threw: ${e.message}")
-                    }
-                }
-            }
-            return job
-        }
 
         /**
          * Bridges an internal Job-returning operation to a suspend caller with a single guard over
@@ -1270,7 +1239,7 @@ class DashX {
          * cancels it when the waiting coroutine is cancelled: the caller holds only the outer Job,
          * and cancelling that must still stop the request.
          */
-        private suspend fun joinCancelling(job: Job) {
+        internal suspend fun joinCancelling(job: Job) {
             try {
                 job.join()
             } catch (t: CancellationException) {
@@ -1458,15 +1427,21 @@ class DashX {
 
             val target = loadTarget ?: return
             // Checked again: a termination callback above may have set an identity of its own.
+            if (tokenLoadStillWanted(target, forceRefresh)) {
+                // Checked once more as it is published: an explicit token set in between has
+                // published its own state, and the load, now stale, would never replace this one.
+                publishDirectIf(ConnectionState.Connecting) { tokenLoadStillWanted(target, forceRefresh) }
+                startOrJoinTokenLoad(forceRefresh, target)
+            }
+        }
+
+        /** Whether [target] is still the provider and identity session to load a token for. */
+        private fun tokenLoadStillWanted(target: TokenLoadTarget, forceRefresh: Boolean): Boolean {
             val now = account.get()
-            if (boundProvider === target.provider &&
+            return boundProvider === target.provider &&
                 now.sessionGeneration == target.sessionGeneration &&
                 now.tokenEpoch == target.tokenEpoch &&
                 (now.identityToken == null || forceRefresh)
-            ) {
-                publishDirect(ConnectionState.Connecting)
-                startOrJoinTokenLoad(forceRefresh, target)
-            }
         }
 
         /**
@@ -1515,19 +1490,27 @@ class DashX {
             forceRefresh: Boolean,
             target: TokenLoadTarget? = null
         ): CompletableDeferred<String?>? {
-            val request = target ?: run {
+            // Checked and claimed under the lock a provider is replaced under, which also clears
+            // the slot: a target whose provider has been replaced since cannot take the slot and
+            // leave the new provider's load joining it, never asked for its own token.
+            val request: TokenLoadTarget
+            val fresh: CompletableDeferred<String?>
+            synchronized(identityLock) {
                 val bound = boundProvider ?: return null
-                val snapshot = account.get()
-                TokenLoadTarget(bound, snapshot.sessionGeneration, snapshot.tokenEpoch)
-            }
-            while (true) {
-                tokenLoadInFlight.get()?.let { return it } // join the in-flight load
-                val fresh = CompletableDeferred<String?>()
-                if (tokenLoadInFlight.compareAndSet(null, fresh)) {
-                    launchTokenLoad(request, forceRefresh, fresh)
-                    return fresh
+                val current = account.get()
+                request = target ?: TokenLoadTarget(bound, current.sessionGeneration, current.tokenEpoch)
+                if (request.provider !== bound ||
+                    request.sessionGeneration != current.sessionGeneration ||
+                    request.tokenEpoch != current.tokenEpoch
+                ) {
+                    return null
                 }
+                tokenLoadInFlight.get()?.let { return it } // join the in-flight load
+                fresh = CompletableDeferred()
+                tokenLoadInFlight.set(fresh)
             }
+            launchTokenLoad(request, forceRefresh, fresh)
+            return fresh
         }
 
         private fun launchTokenLoad(
@@ -2415,12 +2398,16 @@ class DashX {
          * Tracks when configured, else persists for replay after [configure]. [context] is passed in
          * because the `context` field is null before configure() at these (Activity/Service/Receiver)
          * call sites.
+         *
+         * Persisted too while configure() is still loading the stored identity: the request would
+         * only wait in memory for the Keystore, and a process started in the background for a
+         * push may not live that long.
          */
         internal fun trackMessageOrPersist(context: Context, id: String, status: TrackMessageStatus) {
-            if (isConfigured()) {
+            if (isConfigured() && isStorageReady()) {
                 trackMessage(id, status)
             } else {
-                DashXLog.d(tag, "DashX not configured; deferring trackMessage($status) for '$id'")
+                DashXLog.d(tag, "DashX not ready; deferring trackMessage($status) for '$id'")
                 PendingNotificationTracker.enqueueMessage(context, id, status)
             }
         }

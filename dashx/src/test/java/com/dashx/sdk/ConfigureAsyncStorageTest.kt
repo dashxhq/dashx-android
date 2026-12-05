@@ -15,6 +15,7 @@ import com.dashx.android.chat.DashXSubscriptionEnd
 import com.dashx.android.chat.ConversationStateListener
 import com.dashx.android.chat.summarizeInAppChatUnread
 import com.dashx.android.chat.summarizeInAppChatUnreadJob
+import com.dashx.android.graphql.generated.type.TrackMessageStatus
 import com.dashx.android.graphql.generated.SubscribeContactMutation
 import com.dashx.android.graphql.generated.SummarizeInAppChatUnreadQuery
 import com.dashx.android.graphql.generated.UnsubscribeContactMutation
@@ -72,6 +73,7 @@ private const val PERMISSIONS_MIGRATED = "_migrated_from_encrypted_prefs"
 private const val CAMPAIGN_PREFS = "com.dashx.android.campaign_session"
 private const val EVENT_QUEUE_PREFS = "com.dashx.android.event_queue"
 private const val LOGOUT_MARKER_PREFS = "com.dashx.android.pending_logout"
+private const val PENDING_NOTIFICATION_PREFS = "com.dashx.android.pending_notification_tracking"
 
 /** A context whose preference files are in memory; the JVM's stubbed Android returns nothing else. */
 private class InMemoryContext : ContextWrapper(null) {
@@ -1593,6 +1595,22 @@ class ConfigureAsyncStorageTest {
         }
     }
 
+    @Test
+    fun aProviderRegisteredDuringALoadThatShutdownCutShort_isAskedByTheNextConfigure() {
+        val calls = AtomicInteger(0)
+        configure()
+        DashX.setIdentityTokenProvider("A", provider("tokA", calls))
+        DashX.shutdown()
+        releaseStorage()
+        assertEquals("not asked while the stored token was awaited", 0, calls.get())
+
+        configure()
+
+        awaitUntil("the provider's token") { DashX.getIdentityToken() == "tokA" }
+        assertEquals("A", DashX.account.get().uid)
+        assertEquals(1, calls.get())
+    }
+
     // ---- a logout the process may not outlive ----
 
     private fun logoutMarker() = context.file(LOGOUT_MARKER_PREFS).values
@@ -1890,6 +1908,23 @@ class ConfigureAsyncStorageTest {
 
         awaitUntil("the replay") { replayedFor.get() != null }
         assertEquals("A" to "anon-A", replayedFor.get())
+    }
+
+    @Test
+    fun aMessageStatusTrackedWhileStorageLoads_isPersisted_andReplayedOnceTheLoadCompletes() {
+        val replayed = CopyOnWriteArrayList<Pair<String, TrackMessageStatus>>()
+        PendingNotificationTracker.messageReplay = { id, status, _ -> replayed.add(id to status) }
+        configure()
+
+        DashX.trackMessageOrPersist(context, "m1", TrackMessageStatus.DELIVERED)
+
+        val saved = context.file(PENDING_NOTIFICATION_PREFS).values
+        assertTrue("saved while the Keystore stalls: $saved", saved.values.any { it.toString().contains("m1") })
+        assertTrue(replayed.isEmpty())
+        releaseStorage()
+
+        awaitUntil("the replay") { replayed.isNotEmpty() }
+        assertEquals(listOf("m1" to TrackMessageStatus.DELIVERED), replayed.toList())
     }
 
     @Test

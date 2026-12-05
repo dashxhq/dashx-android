@@ -12,7 +12,6 @@ import com.dashx.android.graphql.generated.SendInAppChatMessageMutation
 import com.dashx.android.graphql.generated.SummarizeInAppChatConversationsQuery
 import com.dashx.android.graphql.generated.SummarizeInAppChatMessagesQuery
 import com.dashx.android.graphql.generated.SummarizeInAppChatUnreadQuery
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.serialization.json.JsonObject
 
@@ -62,7 +61,7 @@ private fun requireTokenAndStart(onError: (DashXError) -> Unit, start: (generati
                     (loaded.uid == null || now.uid != loaded.uid))
         when {
             switchedAfterCall -> {
-                val nothingWasStored = calledBeforeExplicitIdentity && loaded.uid == null && loaded.identityToken == null
+                val nothingWasStored = calledBeforeExplicitIdentity && loaded.uid == null && !loaded.hadIdentityToken
                 val error = if (nothingWasStored) DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE) else DashXError.SessionEnded()
                 DashX.launchCallback { runCatching { onError(error) } }
             }
@@ -70,13 +69,7 @@ private fun requireTokenAndStart(onError: (DashXError) -> Unit, start: (generati
                 DashX.launchCallback { runCatching { onError(DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE)) } }
             else -> {
                 // The caller holds this coroutine's Job, so cancelling it must stop the request.
-                val request = start(callSnapshot.sessionGeneration)
-                try {
-                    request.join()
-                } catch (t: CancellationException) {
-                    request.cancel()
-                    throw t
-                }
+                DashX.joinCancelling(start(callSnapshot.sessionGeneration))
             }
         }
     }
