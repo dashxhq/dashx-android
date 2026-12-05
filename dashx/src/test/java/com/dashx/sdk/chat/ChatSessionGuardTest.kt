@@ -73,4 +73,41 @@ class ChatSessionGuardTest {
         ok("still-user-a")
         assertEquals(listOf<Any>("still-user-a"), delivered)
     }
+
+    @Test
+    fun anOperationCalledUnderAnEarlierSession_isNotStarted() {
+        DashX.setCallbackDispatcher(kotlinx.coroutines.Dispatchers.Unconfined)
+        DashX.setIdentity("guard-user-a", "token-a")
+        val calledUnder = DashX.currentSessionGeneration()
+        DashX.setIdentity("guard-user-b", "token-b")
+        val delivered = mutableListOf<Any>()
+        var started = false
+
+        sessionBound<String>({ delivered.add(it) }, { delivered.add(it) }, calledUnder) { _, _ ->
+            started = true
+            Job()
+        }
+
+        assertTrue("the request would have carried the next user's token", !started)
+        assertEquals(1, delivered.size)
+        assertTrue(delivered[0] is DashXError.SessionEnded)
+    }
+
+    @Test
+    fun anOperationStartedLater_isStillBoundToTheSessionItWasCalledUnder() {
+        DashX.setIdentity("guard-user-a", "token-a")
+        val calledUnder = DashX.currentSessionGeneration()
+        val delivered = mutableListOf<Any>()
+        var ok: ((String) -> Unit)? = null
+        sessionBound<String>({ delivered.add(it) }, { delivered.add(it) }, calledUnder) { s, _ ->
+            ok = s
+            Job()
+        }
+
+        DashX.setIdentity("guard-user-b", "token-b")
+        ok!!("user-b-data")
+
+        assertEquals(1, delivered.size)
+        assertTrue(delivered[0] is DashXError.SessionEnded)
+    }
 }

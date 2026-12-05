@@ -140,12 +140,27 @@ internal object ChatCoordinator {
         sessions.remove(key, session)
     }
 
-    /** T2 / T3 / T4: every open session ends; leases hold a terminal Error(SessionEnded). */
-    fun closeAllSessions() {
+    /**
+     * T2 / T3 / T4: every open session ends; leases hold a terminal Error(SessionEnded).
+     *
+     * Called under DashX's identity lock, where no host code may run: the sessions are ended here,
+     * and the returned steps, which publish the terminal state and notify the leases, are run by
+     * the caller once the lock is released and the new account is published.
+     */
+    fun detachAllSessions(): List<() -> Unit> {
         val open = sessions.values.toList()
         sessions.clear()
-        open.forEach { it.endSession() }
+        return open.map { it.detach() }
     }
+
+    /**
+     * Ends the leases opened while configure() was still loading the stored identity, before the
+     * host set one. Called, as [detachAllSessions] is, when the load finds the host has since
+     * signed in as someone other than the stored user: those leases were opened for the stored
+     * user, while leases opened after the sign-in stay.
+     */
+    fun detachUnresolvedLeases(): List<() -> Unit> =
+        sessions.values.toList().map { it.detachUnresolvedLeases() }
 
     /** T0 with waiting leases and no runtime signal yet. */
     fun onIdentityAvailable() {
@@ -178,7 +193,9 @@ internal interface ChatSessionBackend {
         content: JsonObject,
         clientMessageId: String,
         onSuccess: (ChatMessage) -> Unit,
-        onError: (DashXError) -> Unit
+        onError: (DashXError) -> Unit,
+        /** Whether the lease sending this is still live when the request is about to start. */
+        stillValid: () -> Boolean
     )
     fun markRead(
         identityId: String,
@@ -218,7 +235,8 @@ internal object DashXChatSessionBackend : ChatSessionBackend {
         content: JsonObject,
         clientMessageId: String,
         onSuccess: (ChatMessage) -> Unit,
-        onError: (DashXError) -> Unit
+        onError: (DashXError) -> Unit,
+        stillValid: () -> Boolean
     ) {
         DashX.sendInAppChatMessageJob(
             conversationId = conversationId,
@@ -226,7 +244,8 @@ internal object DashXChatSessionBackend : ChatSessionBackend {
             content = content,
             clientMessageId = clientMessageId,
             onSuccess = { result -> onSuccess(ChatMessage.from(result.chatMessageFragment)) },
-            onError = onError
+            onError = onError,
+            stillValid = stillValid
         )
     }
 
@@ -277,6 +296,8 @@ internal class ConversationSession(
     private val mutableState = MutableStateFlow<ConversationState>(ConversationState.Loading)
     val state: StateFlow<ConversationState> get() = mutableState
     private val leases = CopyOnWriteArrayList<Lease>()
+    /** One instance, so a lease told twice that the session ended holds the same state both times. */
+    private val sessionEnded = ConversationState.Error(DashXError.SessionEnded())
     private var ended = false
     private val lock = Any()
     /** The identity session this conversation was opened under. */
@@ -730,12 +751,13 @@ internal class ConversationSession(
     }
 
     private fun publishState(state: ConversationState) {
-        mutableState.value = state
-        notifyListeners(state)
-    }
-
-    private fun notifyListeners(state: ConversationState) {
-        leases.forEach { it.notifyStateListeners(state) }
+        // Under the lock a lease is created and added under: a new lease either starts from this
+        // state or is among those told of it, and cannot fall between the two.
+        val current = synchronized(lock) {
+            mutableState.value = state
+            leases.toList()
+        }
+        current.forEach { it.publish(state) }
     }
 
     private fun loadPreviousPageInternal(
@@ -842,27 +864,59 @@ internal class ConversationSession(
     // ---- lifecycle ----
 
     fun endSession() {
+        detach()()
+    }
+
+    /**
+     * Ends the session without telling anyone yet; see [ChatCoordinator.detachAllSessions]. The
+     * returned step publishes the terminal state and notifies the leases.
+     */
+    fun detach(): () -> Unit {
         val toNotify: List<Lease>
         synchronized(lock) {
-            if (ended) return
+            if (ended) return {}
             ended = true
             toNotify = leases.toList()
             leases.clear()
+            toNotify.forEach { it.markTerminated() }
         }
         subscription?.unsubscribe()
         subscription = null
         backend.setConversationVisible(key.conversationId, false)
-        val terminal = ConversationState.Error(DashXError.SessionEnded())
-        mutableState.value = terminal
-        // The leases list is already cleared; the captured list still gets the terminal state.
-        toNotify.forEach { lease ->
-            lease.notifyStateListeners(terminal)
-            lease.terminatedCallback?.let { cb ->
-                DashX.launchCallback { runCatching { cb(DashXSubscriptionEnd.SessionEnded) } }
-            }
-        }
         ChatCoordinator.remove(key, this)
         scope.cancel()
+        return {
+            mutableState.value = sessionEnded
+            // The leases list is already cleared; the captured list still gets the terminal state.
+            toNotify.forEach { it.publishTerminated() }
+        }
+    }
+
+    /** As [detach], for the leases [ChatCoordinator.detachUnresolvedLeases] ends; the session lives on for the others. */
+    fun detachUnresolvedLeases(): () -> Unit {
+        val toNotify: List<Lease>
+        val teardown: Boolean
+        synchronized(lock) {
+            if (ended) return {}
+            toNotify = leases.filter { it.openedBeforeExplicitIdentity }
+            if (toNotify.isEmpty()) return {}
+            leases.removeAll(toNotify)
+            val wasVisible = toNotify.any { it.visibleNow }
+            toNotify.forEach { it.markTerminated() }
+            if (wasVisible && !anyLeaseVisible()) backend.setConversationVisible(key.conversationId, false)
+            teardown = leases.isEmpty()
+            if (teardown) ended = true
+        }
+        if (teardown) {
+            subscription?.unsubscribe()
+            subscription = null
+            ChatCoordinator.remove(key, this)
+            scope.cancel()
+        }
+        return {
+            if (teardown) mutableState.value = sessionEnded
+            toNotify.forEach { it.publishTerminated() }
+        }
     }
 
     private fun closeLease(lease: Lease) {
@@ -890,10 +944,53 @@ internal class ConversationSession(
         private val closed = AtomicBoolean(false)
         private val stateListeners = CopyOnWriteArrayList<ConversationStateListener>()
 
-        override val conversationId: String get() = key.conversationId
-        override val state: StateFlow<ConversationState> get() = this@ConversationSession.state
+        /**
+         * Opened while configure() was still loading the stored identity and before the host set
+         * one, so for whoever is stored. Read without DashX's identity lock: that lock is taken
+         * before [lock], which is held here, never after it.
+         */
+        val openedBeforeExplicitIdentity: Boolean = run {
+            val storage = DashX.currentStorageSession()
+            val account = DashX.account.get()
+            !account.storageResolved && account.identityRevision == storage.initIdentityRevision
+        }
 
-        fun notifyStateListeners(state: ConversationState) {
+        /**
+         * The session's state for as long as the lease lives, then [sessionEnded] for good. Its
+         * own flow because the session can outlive the lease: what the next user's leases load
+         * must never reach this one.
+         */
+        private val leaseState = MutableStateFlow(mutableState.value)
+        @Volatile private var terminated = false
+        /** Orders this lease's last live state before its terminal one. Never taken under [lock]. */
+        private val stateLock = Any()
+
+        override val conversationId: String get() = key.conversationId
+        override val state: StateFlow<ConversationState> get() = leaseState
+
+        fun publish(state: ConversationState) {
+            synchronized(stateLock) {
+                if (terminated) return
+                leaseState.value = state
+            }
+            if (!terminated) notifyStateListeners(state)
+        }
+
+        /** The lease stops sending and stops following the session; [publishTerminated] tells its holder. */
+        fun markTerminated() {
+            terminated = true
+            visibleNow = false
+        }
+
+        fun publishTerminated() {
+            synchronized(stateLock) { leaseState.value = sessionEnded }
+            notifyStateListeners(sessionEnded)
+            terminatedCallback?.let { cb ->
+                DashX.launchCallback { runCatching { cb(DashXSubscriptionEnd.SessionEnded) } }
+            }
+        }
+
+        private fun notifyStateListeners(state: ConversationState) {
             stateListeners.forEach { l ->
                 DashX.launchCallback { runCatching { l.onConversationStateChanged(state) } }
             }
@@ -904,7 +1001,7 @@ internal class ConversationSession(
             // Replay: a lease opened into an already-loaded conversation renders now, not on the
             // next change. Reads the freshest state at delivery, on the callback dispatcher like
             // every other notification — a duplicate render is harmless, a blank screen is not.
-            DashX.launchCallback { runCatching { listener.onConversationStateChanged(mutableState.value) } }
+            DashX.launchCallback { runCatching { listener.onConversationStateChanged(leaseState.value) } }
         }
         override fun removeStateListener(listener: ConversationStateListener) { stateListeners.remove(listener) }
         override fun setOnTerminated(callback: ((DashXSubscriptionEnd) -> Unit)?) { terminatedCallback = callback }
@@ -919,7 +1016,8 @@ internal class ConversationSession(
             val clientMessageId = UUID.randomUUID().toString()
             // A retained screen must not post into a conversation its lease or identity has left:
             // the request would carry the next identity's token.
-            if (closed.get() || !canSend()) {
+            fun ended() = closed.get() || terminated || !canSend()
+            if (ended()) {
                 DashX.launchCallback { runCatching { onError(DashXError.SessionEnded()) } }
                 return clientMessageId
             }
@@ -938,7 +1036,10 @@ internal class ConversationSession(
                     scope.launch(syncLane) { mergeLive(message) }
                     onSuccess(message)
                 },
-                onError = onError
+                onError = onError,
+                // Checked again as the request starts: a send made while configure() was loading
+                // the stored identity waits for the load, which may end this lease meanwhile.
+                stillValid = { !ended() }
             )
             return clientMessageId
         }
@@ -948,7 +1049,7 @@ internal class ConversationSession(
         }
 
         override fun loadPreviousPage(onError: ((DashXError) -> Unit)?, onComplete: () -> Unit) {
-            if (closed.get()) {
+            if (closed.get() || terminated) {
                 DashX.launchCallback { runCatching { onComplete() } }
                 return
             }
@@ -956,7 +1057,7 @@ internal class ConversationSession(
         }
 
         override fun setVisible(visible: Boolean) {
-            if (closed.get()) return
+            if (closed.get() || terminated) return
             this.visibleNow = visible
             val any = anyLeaseVisible()
             backend.setConversationVisible(key.conversationId, any)

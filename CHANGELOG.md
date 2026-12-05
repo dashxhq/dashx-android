@@ -2,6 +2,49 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [1.8.0] — 2026-12-02
+
+### Added
+
+- **Recovery of an interrupted logout.** On the next launch, DashX can recover a logout interrupted
+  before its identity write completed, so the logged-out account is not loaded again. For an
+  interrupted `reset()` it also deletes the Firebase token and unsubscribes it, best effort.
+
+### Changed
+
+- **`DashX.getIdentityToken()` and `DashX.hasIdentityToken` may return `null` / `false` right after
+  `DashX.configure()`.** The stored identity is now loaded in the background, so these synchronous
+  getters see it only once the load completes, or after an explicit `setIdentity()`. Operations
+  that need the stored identity wait automatically.
+- **`subscribe()` registers the device for the account that was current when it was called**, not
+  the one current when Firebase returns the token. A `reset()`, `unsubscribe()` or account switch
+  made in between drops that subscribe; call `subscribe()` again for the new account.
+
+### Fixed
+
+- **`DashX.configure()` now opens encrypted preferences and loads the stored identity off the main
+  thread, avoiding startup ANRs caused by a stalled Android Keystore**, including on background
+  process starts triggered by push notifications. Loading the offline event queue, replaying
+  pending notification tracking and discovering library info providers also moved to the
+  background.
+- **Calling `subscribe()` immediately after `reset()` or `unsubscribe()` now waits for pending
+  cleanup before requesting the current FCM token**, instead of being dropped. This applies to the
+  no-argument overload.
+- **`setIdentity()`, `setIdentityTokenProvider()`, `reset()`, `subscribe()`, `unsubscribe()`,
+  `SystemContext.fetchSystemContext()`, and `PermissionUtils` no longer block the main thread on
+  Keystore initialization.** Storage loads and writes run on a serialized background lane,
+  permission-rationale flags use dedicated plain `SharedPreferences` (with off-thread upgrade
+  migration), and advertising info is served from an in-memory cache.
+- **Eliminated duplicate advertising-info fetches at startup** in `SystemContext.configure()`.
+- **An account saved without an identity token while the Keystore was unavailable no longer picks
+  up the previous account's token** once encrypted storage opens again.
+- **Notification delivered, opened and dismissed statuses reported while the stored identity is
+  still loading are saved and sent once it has loaded**, rather than held only in memory.
+- **`subscribe()` after switching accounts with `setIdentity()` now registers the new account**,
+  where the same FCM token recorded for the previous account used to make it a no-op.
+- **A token provider registered just as another one's load starts is now asked for its token**,
+  instead of the connection staying in `Connecting`.
+
 ## [1.7.0] — 2026-12-01
 
 ### Added
