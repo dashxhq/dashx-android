@@ -18,7 +18,12 @@ All notable changes to `dashx-android` are documented in this file. Format loose
   that need the stored identity wait automatically.
 - **`subscribe()` registers the device for the account that was current when it was called**, not
   the one current when Firebase returns the token. A `reset()`, `unsubscribe()` or account switch
-  made in between drops that subscribe; call `subscribe()` again for the new account.
+  made in between drops that subscribe; call `subscribe()` again for the new account. Signing in
+  from an anonymous account is not a switch: that subscribe is sent for the anonymous account.
+- **Calling `configure()` again while configured no longer re-reads the stored identity.** The
+  identity in memory is kept; only `shutdown()` followed by `configure()` loads it again.
+- **Registering a token provider while the stored identity is loading publishes `Connecting`**,
+  then `Idle` when the stored token is used instead of the provider's.
 
 ### Fixed
 

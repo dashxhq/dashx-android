@@ -1000,8 +1000,7 @@ class DashX {
                         it,
                         // The account it was subscribed for, which a switch made without a
                         // subscribe() leaves behind; not recorded by versions before this one.
-                        prefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID)
-                            ?: prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_UID),
+                        prefs.subscribedAccountUid(orElse = prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_UID)),
                         prefs.getStringOrNull(SHARED_PREFERENCES_KEY_ACCOUNT_ANONYMOUS_UID)
                     )
                 }
@@ -1015,6 +1014,15 @@ class DashX {
             if (!committed) return null
             LogoutMarker.settle(ctx, savedAt = 0L, encrypted = encrypted, signedIn = false)
             return subscription
+        }
+
+        /**
+         * The account uid the saved token was subscribed for, null for an anonymous account, which
+         * is recorded as an empty value; [orElse] when none is recorded, as by earlier versions.
+         */
+        private fun SharedPreferences.subscribedAccountUid(orElse: String?): String? {
+            val recorded = getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID) ?: return orElse
+            return recorded.ifEmpty { null }
         }
 
         private fun SharedPreferences.Editor.removeRecordedSubscription() {
@@ -2830,8 +2838,7 @@ class DashX {
                     val savedLibraryVersion =
                         sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION)
 
-                    val savedAccountUid =
-                        sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID)
+                    val savedAccountUid = sharedPrefs.subscribedAccountUid(orElse = null)
 
                     // Cache-hit gate. Skip only when both token AND library version
                     // match — otherwise an SDK upgrade never refreshes the contact's
@@ -3076,6 +3083,9 @@ class DashX {
                     // Written before the in-flight count is released, so an unsubscribe waiting
                     // on this subscribe finds the token it has to clear.
                     withContext(storageDispatcher) {
+                        // Before the gate below: reset() moves that generation before it marks
+                        // its logout, so a mark this misses is one the gate has already seen.
+                        val markedAt = LogoutMarker.generation()
                         // Gate on generation rather than [hasActiveUnsubscribe]
                         // so a response landing AFTER unsubscribe has fully
                         // returned is still recognized as stale.
@@ -3094,7 +3104,7 @@ class DashX {
                             context?.let { c ->
                                 getDashXSharedPreferences(c).edit().apply {
                                     putString(SHARED_PREFERENCES_KEY_DEVICE_TOKEN, token)
-                                    putString(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID, accountUid)
+                                    putString(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID, accountUid ?: "")
                                     putString(
                                         SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION,
                                         BuildConfig.VERSION_NAME
@@ -3110,6 +3120,8 @@ class DashX {
                                         )
                                     }
                                 }.apply()
+                                // Not for a backfill, which records again the token already there.
+                                if (!isAdInfoRefresh) LogoutMarker.subscriptionRecorded(c, markedAt)
                             }
                         }.onFailure { DashXLog.e(tag, "Failed to record the subscription: ${it.message}") }
                     }
@@ -3124,12 +3136,20 @@ class DashX {
             }
         }
 
+        /** The saved device token, with the account record kept beside it: absent, empty for anonymous, or a uid. */
+        private class SavedSubscription(val token: String, private val recordedAccountUid: String?) {
+            /** The account uid it was subscribed for; the caller's when none was recorded. */
+            fun accountUid(callerUid: String?): String? =
+                if (recordedAccountUid == null) callerUid else recordedAccountUid.ifEmpty { null }
+        }
+
         /** Reads the saved device token and, when there is one, clears it and its version markers. */
-        private fun takeSavedDeviceToken(ctx: Context): String? {
+        private fun takeSavedDeviceToken(ctx: Context): SavedSubscription? {
             val sharedPrefs = getDashXSharedPreferences(ctx)
             val savedToken = sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_DEVICE_TOKEN) ?: return null
+            val recordedAccountUid = sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID)
             sharedPrefs.edit().apply { removeRecordedSubscription() }.apply()
-            return savedToken
+            return SavedSubscription(savedToken, recordedAccountUid)
         }
 
         /**
@@ -3229,7 +3249,7 @@ class DashX {
             storageScope.launch {
                 try {
                     // Phase 1 (on storageDispatcher, ahead of any subscribe called after this):
-                    val savedToken = try {
+                    val saved = try {
                         takeSavedDeviceToken(ctx)
                     } catch (t: Throwable) {
                         val message = "Failed to clear the recorded push subscription: ${t.message ?: t::class.java.simpleName}"
@@ -3240,6 +3260,7 @@ class DashX {
                         return@launch
                     }
 
+                    val savedToken = saved?.token
                     if (savedToken == null && inFlightSubscribes == null) {
                         // Released here, still on the lane, so a subscribe queued right behind this goes through.
                         releaseActiveUnsubscribeGuard(flightId)
@@ -3305,7 +3326,9 @@ class DashX {
                             drainInFlightSubscribes()
 
                             val tokens = LinkedHashSet<SubscribedToken>()
-                            savedToken?.let { tokens.add(SubscribedToken(it, uid, anonymousUid)) }
+                            // For the account it was subscribed for: a switch made without a
+                            // subscribe() leaves the token recorded for the account before.
+                            saved?.let { tokens.add(SubscribedToken(it.token, it.accountUid(uid), anonymousUid)) }
                             tokens.addAll(staleTokens)
 
                             var anyUnsubscribed = false

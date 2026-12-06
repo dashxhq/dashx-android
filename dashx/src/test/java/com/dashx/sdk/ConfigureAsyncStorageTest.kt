@@ -1896,6 +1896,79 @@ class ConfigureAsyncStorageTest {
     }
 
     @Test
+    fun aSubscriptionRecordedAfterAResetInTheFallbackFile_isNotClearedOnTheNextLaunch() {
+        val fallback = InMemorySharedPreferences()
+        fallback.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] = "old"
+        markEarlierLogout(clearSubscription = true)
+        val deletions = AtomicInteger(0)
+        acceptPushSubscriptions(deleteFirebaseToken = { deletions.incrementAndGet(); null })
+        openFallback(fallback)
+        configure()
+        releaseStorage()
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals("left for the encrypted file", true, logoutMarker()["pending"])
+        assertEquals("and its cleanup with it", true, logoutMarker()["clear_subscription"])
+
+        DashX.subscribe("new")
+        awaitUntil("the recorded token") { fallback.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] == "new" }
+        drainStorageLane()
+        assertEquals("the cleanup was for the subscription before", false, logoutMarker()["clear_subscription"])
+
+        // The next launch, the Keystore still failing.
+        DashX.shutdown()
+        LogoutMarker.resetForTesting()
+        openFallback(fallback)
+        configure()
+        drainStorageLane()
+        settleSubscribes()
+
+        assertEquals("new", fallback.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+        assertEquals(listOf("old"), unsubscribes.map { it.input.value })
+        assertEquals(1, deletions.get())
+    }
+
+    @Test
+    fun aResetMadeWhileTheKeystoreFails_stillCleansUpTheEncryptedSubscription_onceItOpensAgain() {
+        store("A", "anon-A", "tokenA")
+        storeDeviceToken("old")
+        identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID] = "A"
+        acceptPushSubscriptions()
+        openFallback(InMemorySharedPreferences())
+        configure()
+        releaseStorage()
+
+        DashX.reset()
+        drainStorageLane()
+        settleSubscribes()
+        assertTrue("nothing recorded in the fallback file to unsubscribe", unsubscribes.isEmpty())
+        assertEquals(true, logoutMarker()["clear_subscription"])
+
+        relaunchWithTheEncryptedFile(identityPrefs)
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals(listOf("old" to "A"), unsubscribes.map { it.input.value to it.input.accountUid.getOrNull() })
+        assertNull(identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN])
+        assertNull(storedUid())
+        assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
+    }
+
+    @Test
+    fun anUnsubscribeAfterASwitchMadeWithoutASubscribe_isSentForTheAccountTheTokenWasSubscribedFor() {
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+        DashX.setIdentity("A", "tokA")
+        DashX.subscribe("fcm")
+        awaitUntil("the recorded token") { identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] == "fcm" }
+
+        DashX.setIdentity("B", "tokB")
+        DashX.unsubscribe()
+
+        awaitUntil("the unsubscribe") { unsubscribes.isNotEmpty() }
+        assertEquals(listOf("fcm" to "A"), unsubscribes.map { it.input.value to it.input.accountUid.getOrNull() })
+    }
+
+    @Test
     fun aSubscribeDuringTheLoad_waitsForTheResetAnEarlierProcessDidNotFinish_andSendsTheNewToken() {
         store("A", "anon-A", "tokenA")
         storeDeviceToken("old")

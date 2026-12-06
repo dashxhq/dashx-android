@@ -98,7 +98,8 @@ internal object LogoutMarker {
     /**
      * A save made at [savedAt], or the load's write of an earlier logout at 0, is on disk in the
      * store that is open. Nothing is settled once a later logout is marked, nor by a logout saved
-     * in the plaintext file, which the encrypted one does not hold yet.
+     * in the plaintext file, which the encrypted one does not hold yet: the marker, its
+     * [KEY_CLEAR_SUBSCRIPTION] included, stands until the encrypted file opens.
      */
     fun settle(ctx: Context, savedAt: Long, encrypted: Boolean, signedIn: Boolean) {
         synchronized(lock) {
@@ -107,6 +108,20 @@ internal object LogoutMarker {
                 file(ctx).edit().clear().apply()
                 onDisk = false
             }.onFailure { DashXLog.e(TAG, "Failed to settle the logout marker: ${it.message}") }
+        }
+    }
+
+    /**
+     * A subscription has been recorded since the logout: a pending [KEY_CLEAR_SUBSCRIPTION] is for
+     * the one before it and must not clear this one on a later launch, as it would on every launch
+     * while the marker cannot settle. Not once a logout has been marked after [recordedAt], taken
+     * before the subscription was recorded: that logout's cleanup is for this subscription.
+     */
+    fun subscriptionRecorded(ctx: Context, recordedAt: Long) {
+        synchronized(lock) {
+            if (!onDisk || generation != recordedAt) return
+            runCatching { file(ctx).edit().putBoolean(KEY_CLEAR_SUBSCRIPTION, false).apply() }
+                .onFailure { DashXLog.e(TAG, "Failed to update the logout marker: ${it.message}") }
         }
     }
 
