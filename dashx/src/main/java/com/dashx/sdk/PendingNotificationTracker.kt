@@ -53,16 +53,29 @@ internal object PendingNotificationTracker {
 
     // --- Seams (production defaults call into DashX / real prefs; overridden in tests) ---
 
-    internal var isConfiguredProvider: () -> Boolean = { DashX.isConfigured() }
+    private val defaultEventReplay: (String, HashMap<String, String>, DashXCampaign?, Pair<String?, String?>?) -> Unit =
+        { event, data, campaign, identity ->
+            DashX.trackJob(event, data, campaignSnapshot = CampaignSnapshot(campaign), identityOverride = identity)
+        }
+
+    /**
+     * Whether an entry can be replayed now. Not while configure() is still loading the stored
+     * account: the entry belongs to that account, and configure() replays it once it is known.
+     */
+    internal var isConfiguredProvider: () -> Boolean = { DashX.isConfigured() && DashX.isStorageReady() }
+    /** The account entries recorded before configure() belong to; see [DashX.startupReplayIdentity]. */
+    internal var replayIdentityProvider: () -> Pair<String?, String?>? = { DashX.startupReplayIdentity() }
     internal var messageReplay: (String, TrackMessageStatus, String) -> Unit =
         { id, status, timestamp -> DashX.trackMessage(id, status, timestamp) }
-    internal var eventReplay: (String, HashMap<String, String>, DashXCampaign?) -> Unit =
-        { event, data, campaign -> DashX.trackJob(event, data, campaignSnapshot = CampaignSnapshot(campaign)) }
+    /** The last argument is the account the event belongs to, or null for the one current at replay. */
+    internal var eventReplay: (String, HashMap<String, String>, DashXCampaign?, Pair<String?, String?>?) -> Unit =
+        defaultEventReplay
 
     internal fun resetSeamsForTesting() {
-        isConfiguredProvider = { DashX.isConfigured() }
+        isConfiguredProvider = { DashX.isConfigured() && DashX.isStorageReady() }
+        replayIdentityProvider = { DashX.startupReplayIdentity() }
         messageReplay = { id, status, timestamp -> DashX.trackMessage(id, status, timestamp) }
-        eventReplay = { event, data, campaign -> DashX.trackJob(event, data, campaignSnapshot = CampaignSnapshot(campaign)) }
+        eventReplay = defaultEventReplay
     }
 
     // --- Public API (production, Context-backed) ---
@@ -73,7 +86,13 @@ internal object PendingNotificationTracker {
     fun enqueueEvent(context: Context, event: String, data: HashMap<String, String>, campaign: DashXCampaign? = null) =
         enqueueEvent(SharedPrefsStore(context), event, data, campaign)
 
-    fun flush(context: Context) = flush(SharedPrefsStore(context))
+    /**
+     * [replayIdentity] is the account the entries belong to when that is not the current one:
+     * configure() loads the stored account in the background, and the host may have signed in as
+     * someone else by the time the entries recorded before it are replayed.
+     */
+    fun flush(context: Context, replayIdentity: Pair<String?, String?>? = null) =
+        flush(SharedPrefsStore(context), replayIdentity)
 
     // --- Core (store-backed, unit-testable without Android) ---
 
@@ -110,7 +129,7 @@ internal object PendingNotificationTracker {
 
     /** Replay everything persisted, then clear — atomically under [lock] so concurrent flushes
      *  can't double-send. Called after configure() (from [DashX.init]) and from [append]. */
-    internal fun flush(store: PendingStore) {
+    internal fun flush(store: PendingStore, replayIdentity: Pair<String?, String?>? = null) {
         val entries = synchronized(lock) {
             val current = store.read()
             if (current.isEmpty()) return
@@ -119,7 +138,7 @@ internal object PendingNotificationTracker {
         }
 
         for (entry in entries) {
-            replay(entry)
+            replay(entry, replayIdentity)
         }
     }
 
@@ -137,11 +156,11 @@ internal object PendingNotificationTracker {
         // persisted (saw an empty store), it would sit pending until the next configure(). Re-check
         // and self-flush; [flush] clears under [lock], so a double-take is a harmless no-op.
         if (isConfiguredProvider()) {
-            flush(store)
+            flush(store, replayIdentityProvider())
         }
     }
 
-    private fun replay(entry: Entry) {
+    private fun replay(entry: Entry, replayIdentity: Pair<String?, String?>?) {
         try {
             when (entry.kind) {
                 Entry.KIND_MESSAGE -> {
@@ -150,7 +169,7 @@ internal object PendingNotificationTracker {
                 }
                 Entry.KIND_EVENT -> {
                     val event = entry.event ?: return
-                    eventReplay(event, HashMap(entry.data ?: emptyMap()), entry.campaign)
+                    eventReplay(event, HashMap(entry.data ?: emptyMap()), entry.campaign, replayIdentity)
                 }
             }
         } catch (e: Throwable) {

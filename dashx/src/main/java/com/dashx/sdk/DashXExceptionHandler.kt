@@ -18,8 +18,12 @@ class DashXExceptionHandler(private val mainExceptionHandler: Thread.UncaughtExc
     }
 
     override fun uncaughtException(thread: Thread, exception: Throwable) {
-        DashX.trackAppCrashed(exception)
-
-        mainExceptionHandler.uncaughtException(thread, exception)
+        try {
+            DashX.trackAppCrashed(exception)
+        } catch (_: Throwable) {
+            // The crash being reported is the one that matters.
+        } finally {
+            mainExceptionHandler.uncaughtException(thread, exception)
+        }
     }
 }

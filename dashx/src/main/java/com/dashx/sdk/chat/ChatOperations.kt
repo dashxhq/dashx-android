@@ -20,10 +20,67 @@ import kotlinx.serialization.json.JsonObject
 
 private fun notIdentifiedJob(onError: (DashXError) -> Unit): Job =
     DashX.launchCallback {
-        runCatching {
-            onError(DashXError.NotIdentified("Identity token is not set. Call setIdentity(uid, token) or setIdentityTokenProvider() first."))
+        runCatching { onError(DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE)) }
+    }
+
+private fun sessionEndedJob(onError: (DashXError) -> Unit): Job =
+    DashX.launchCallback { runCatching { onError(DashXError.SessionEnded()) } }
+
+private const val NOT_IDENTIFIED_MESSAGE =
+    "Identity token is not set. Call setIdentity(uid, token) or setIdentityTokenProvider() first."
+
+/**
+ * Starts an operation when an identity token is held. Called while configure() is still loading the
+ * stored identity, it waits for the load instead of failing on the empty account, and then runs
+ * only for the identity it was called under: if the host has set another one meanwhile, the
+ * operation ends with [DashXError.SessionEnded] and never runs as the new user.
+ *
+ * [start] is given the identity session the operation was called under, for [sessionBound]: the
+ * session current when the wait ends may already be the next user's.
+ */
+private fun requireTokenAndStart(
+    onError: (DashXError) -> Unit,
+    /** Checked last, as the operation is about to start: false ends it with [DashXError.SessionEnded]. */
+    stillValid: () -> Boolean = { true },
+    start: (generation: Long) -> Job
+): Job {
+    val (session, wasReady, callSnapshot) = DashX.captureCall()
+    // Nothing to wait for either once the stored token can no longer be restored for this call,
+    // after a logout or reset during the load: whoever signs in next is not who called.
+    val nothingToRestore = callSnapshot.identityToken == null && !callSnapshot.storageTokenEligible
+    if (wasReady || nothingToRestore) {
+        if (!stillValid()) return sessionEndedJob(onError)
+        if (callSnapshot.identityToken == null) return notIdentifiedJob(onError)
+        return start(callSnapshot.sessionGeneration)
+    }
+    return DashX.launchAfterStorageReady(session) { loaded ->
+        val now = DashX.account.get()
+        val calledBeforeExplicitIdentity = callSnapshot.identityRevision == session.initIdentityRevision
+        // Also when nothing was stored and the host has signed in since: whoever that is did
+        // not make this call, which had no token to run under.
+        val switchedAfterCall =
+            now.sessionGeneration != callSnapshot.sessionGeneration ||
+                DashX.storedUserLeft(session, callSnapshot, now, loaded.uid) ||
+                (calledBeforeExplicitIdentity &&
+                    now.identityRevision != session.initIdentityRevision &&
+                    loaded.uid == null)
+        when {
+            // Before the missing-token case: an ended lease reports its end, whoever is signed in now.
+            !stillValid() -> sessionEndedJob(onError)
+            switchedAfterCall -> {
+                val nothingWasStored = calledBeforeExplicitIdentity && loaded.uid == null && !loaded.hadIdentityToken
+                val error = if (nothingWasStored) DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE) else DashXError.SessionEnded()
+                DashX.launchCallback { runCatching { onError(error) } }
+            }
+            now.identityToken == null ->
+                DashX.launchCallback { runCatching { onError(DashXError.NotIdentified(NOT_IDENTIFIED_MESSAGE)) } }
+            else -> {
+                // The caller holds this coroutine's Job, so cancelling it must stop the request.
+                DashX.joinCancelling(start(callSnapshot.sessionGeneration))
+            }
         }
     }
+}
 
 /**
  * Gates an operation's callbacks on the identity session it began under. These jobs run on the
@@ -35,10 +92,13 @@ private fun notIdentifiedJob(onError: (DashXError) -> Unit): Job =
 internal fun <T> sessionBound(
     onSuccess: (T) -> Unit,
     onError: (DashXError) -> Unit,
+    /** The identity session the operation was called under, when that was before this call. */
+    generation: Long = DashX.currentSessionGeneration(),
     start: ((T) -> Unit, (DashXError) -> Unit) -> Job
 ): Job {
-    val generation = DashX.currentSessionGeneration()
     fun stale() = DashX.currentSessionGeneration() != generation
+    // Already another identity's session: the request would carry that identity's token.
+    if (stale()) return DashX.launchCallback { runCatching { onError(DashXError.SessionEnded()) } }
     return start(
         { result -> if (stale()) onError(DashXError.SessionEnded()) else onSuccess(result) },
         { error -> if (stale()) onError(DashXError.SessionEnded()) else onError(error) }
@@ -66,18 +126,21 @@ internal fun DashX.Companion.sendInAppChatMessageJob(
     content: JsonObject,
     clientMessageId: String,
     onSuccess: (result: SendInAppChatMessageMutation.SendInAppChatMessage) -> Unit,
-    onError: (error: DashXError) -> Unit
+    onError: (error: DashXError) -> Unit,
+    /** For a send made through a lease: whether that lease is still live as the request starts. */
+    stillValid: () -> Boolean = { true }
 ): Job {
-    if (account.get().identityToken == null) return notIdentifiedJob(onError)
     val mutation = SendInAppChatMessageMutation(
         conversationId = conversationId,
         identityId = identityId,
         content = content,
         clientMessageId = clientMessageId
     )
-    return sessionBound(onSuccess, onError) { ok, err ->
-        executeMutation(mutation, err) { result ->
-            result.data?.sendInAppChatMessage?.let(ok)
+    return requireTokenAndStart(onError, stillValid) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeMutation(mutation, err, expectedSessionGeneration = generation) { result ->
+                result.data?.sendInAppChatMessage?.let(ok)
+            }
         }
     }
 }
@@ -100,16 +163,17 @@ internal fun DashX.Companion.fetchInAppChatMessagesJob(
     onSuccess: (result: List<FetchInAppChatMessagesQuery.FetchInAppChatMessage>) -> Unit,
     onError: (error: DashXError) -> Unit
 ): Job {
-    if (account.get().identityToken == null) return notIdentifiedJob(onError)
     val query = FetchInAppChatMessagesQuery(
         conversationId = conversationId,
         limit = limit?.let { Optional.Present(it) } ?: Optional.Absent,
         page = page?.let { Optional.Present(it) } ?: Optional.Absent,
         afterMessageId = afterMessageId?.let { Optional.Present(it) } ?: Optional.Absent
     )
-    return sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            ok(result.data?.fetchInAppChatMessages ?: listOf())
+    return requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                ok(result.data?.fetchInAppChatMessages ?: listOf())
+            }
         }
     }
 }
@@ -125,11 +189,12 @@ internal fun DashX.Companion.summarizeInAppChatMessagesJob(
     onSuccess: (count: Int) -> Unit,
     onError: (error: DashXError) -> Unit
 ): Job {
-    if (account.get().identityToken == null) return notIdentifiedJob(onError)
     val query = SummarizeInAppChatMessagesQuery(conversationId = conversationId)
-    return sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            result.data?.summarizeInAppChatMessages?.count?.let(ok)
+    return requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                result.data?.summarizeInAppChatMessages?.count?.let(ok)
+            }
         }
     }
 }
@@ -143,7 +208,6 @@ fun DashX.Companion.fetchInAppChatConversations(
     onSuccess: (result: List<FetchInAppChatConversationsQuery.FetchInAppChatConversation>) -> Unit,
     onError: (error: DashXError) -> Unit
 ) {
-    if (account.get().identityToken == null) { notIdentifiedJob(onError); return }
     val query = FetchInAppChatConversationsQuery(
         identityId = identityId,
         limit = limit?.let { Optional.Present(it) } ?: Optional.Absent,
@@ -151,9 +215,11 @@ fun DashX.Companion.fetchInAppChatConversations(
         statuses = statuses?.let { Optional.Present(it) } ?: Optional.Absent,
         properties = properties?.let { Optional.Present(it) } ?: Optional.Absent
     )
-    sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            ok(result.data?.fetchInAppChatConversations ?: listOf())
+    requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                ok(result.data?.fetchInAppChatConversations ?: listOf())
+            }
         }
     }
 }
@@ -164,11 +230,12 @@ fun DashX.Companion.fetchInAppChatConversation(
     onSuccess: (result: FetchInAppChatConversationQuery.FetchInAppChatConversation) -> Unit,
     onError: (error: DashXError) -> Unit
 ) {
-    if (account.get().identityToken == null) { notIdentifiedJob(onError); return }
     val query = FetchInAppChatConversationQuery(identityId = identityId, conversationId = conversationId)
-    sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            result.data?.fetchInAppChatConversation?.let(ok)
+    requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                result.data?.fetchInAppChatConversation?.let(ok)
+            }
         }
     }
 }
@@ -180,15 +247,16 @@ fun DashX.Companion.summarizeInAppChatConversations(
     onSuccess: (count: Int) -> Unit,
     onError: (error: DashXError) -> Unit
 ) {
-    if (account.get().identityToken == null) { notIdentifiedJob(onError); return }
     val query = SummarizeInAppChatConversationsQuery(
         identityId = identityId,
         statuses = statuses?.let { Optional.Present(it) } ?: Optional.Absent,
         properties = properties?.let { Optional.Present(it) } ?: Optional.Absent
     )
-    sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            result.data?.summarizeInAppChatConversations?.count?.let(ok)
+    requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                result.data?.summarizeInAppChatConversations?.count?.let(ok)
+            }
         }
     }
 }
@@ -204,11 +272,12 @@ internal fun DashX.Companion.summarizeInAppChatUnreadJob(
     onSuccess: (count: Int) -> Unit,
     onError: (error: DashXError) -> Unit
 ): Job {
-    if (account.get().identityToken == null) return notIdentifiedJob(onError)
     val query = SummarizeInAppChatUnreadQuery(identityId = identityId)
-    return sessionBound(onSuccess, onError) { ok, err ->
-        executeQuery(query, err) { result ->
-            result.data?.summarizeInAppChatUnread?.count?.let(ok)
+    return requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeQuery(query, err, expectedSessionGeneration = generation) { result ->
+                result.data?.summarizeInAppChatUnread?.count?.let(ok)
+            }
         }
     }
 }
@@ -228,15 +297,16 @@ internal fun DashX.Companion.markInAppChatConversationReadJob(
     onSuccess: (success: Boolean) -> Unit,
     onError: (error: DashXError) -> Unit
 ): Job {
-    if (account.get().identityToken == null) return notIdentifiedJob(onError)
     val mutation = MarkInAppChatConversationReadMutation(
         identityId = identityId,
         conversationId = conversationId,
         lastMessageId = lastMessageId
     )
-    return sessionBound(onSuccess, onError) { ok, err ->
-        executeMutation(mutation, err) { result ->
-            result.data?.markInAppChatConversationRead?.success?.let(ok)
+    return requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeMutation(mutation, err, expectedSessionGeneration = generation) { result ->
+                result.data?.markInAppChatConversationRead?.success?.let(ok)
+            }
         }
     }
 }
@@ -247,11 +317,12 @@ fun DashX.Companion.resolveInAppChatConversation(
     onSuccess: (result: ResolveInAppChatConversationMutation.ResolveInAppChatConversation) -> Unit,
     onError: (error: DashXError) -> Unit
 ) {
-    if (account.get().identityToken == null) { notIdentifiedJob(onError); return }
     val mutation = ResolveInAppChatConversationMutation(identityId = identityId, conversationId = conversationId)
-    sessionBound(onSuccess, onError) { ok, err ->
-        executeMutation(mutation, err) { result ->
-            result.data?.resolveInAppChatConversation?.let(ok)
+    requireTokenAndStart(onError) { generation ->
+        sessionBound(onSuccess, onError, generation) { ok, err ->
+            executeMutation(mutation, err, expectedSessionGeneration = generation) { result ->
+                result.data?.resolveInAppChatConversation?.let(ok)
+            }
         }
     }
 }

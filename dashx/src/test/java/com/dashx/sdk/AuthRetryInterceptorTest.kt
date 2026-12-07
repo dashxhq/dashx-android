@@ -242,4 +242,25 @@ class AuthRetryInterceptorTest {
         assertEquals(1, refreshes)
         assertSame(rejected, result)
     }
+
+    @Test
+    fun tokenIsSnapshottedAfterStorageHasLoaded_soAnExpiredStoredTokenIsTheOneDropped() {
+        val heldToken = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val dropped = java.util.concurrent.atomic.AtomicReference<String?>("nothing dropped")
+        val chain = FakeChain(listOf(unauthorized("Incorrect Identity Token: Expired"), response(data = executedData())))
+        val interceptor = AuthRetryInterceptor(
+            refreshToken = { false },
+            sessionGeneration = { 1L },
+            currentToken = { heldToken.get() },
+            dropExpiredToken = { rejected -> dropped.set(rejected); true },
+            // The stored token becomes the held one only when storage has loaded.
+            awaitStorageReady = { heldToken.set("stored-expired") }
+        )
+
+        val result = runBlocking { interceptor.intercept(request, chain).first() }
+
+        assertEquals("stored-expired", dropped.get())
+        assertEquals(2, chain.proceeds.get())
+        assertEquals(7, result.data?.summarizeInAppChatMessages?.count)
+    }
 }

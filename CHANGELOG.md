@@ -2,6 +2,67 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [1.8.0] — 2026-12-02
+
+### Added
+
+- **Recovery of an interrupted logout.** On the next launch, DashX can recover a logout interrupted
+  before its identity write completed, so the logged-out account is not loaded again. For an
+  interrupted `reset()` it also deletes the Firebase token and unsubscribes it, best effort.
+
+### Changed
+
+- **`DashX.getIdentityToken()` and `DashX.hasIdentityToken` may return `null` / `false` right after
+  `DashX.configure()`.** The stored identity is now loaded in the background, so these synchronous
+  getters see it only once the load completes, or after an explicit `setIdentity()`. Operations
+  that need the stored identity wait automatically.
+- **`subscribe()` registers the device for the account that was current when it was called**, not
+  the one current when Firebase returns the token. A `reset()`, `unsubscribe()` or account switch
+  made in between drops that subscribe; call `subscribe()` again for the new account. Signing in
+  from an anonymous account is not a switch: that subscribe is sent for the anonymous account.
+- **Calling `configure()` again while configured no longer re-reads the stored identity.** The
+  identity in memory is kept; only `shutdown()` followed by `configure()` loads it again.
+- **Registering a token provider while the stored identity is loading publishes `Connecting`**,
+  then `Idle` when the stored token is used instead of the provider's.
+
+### Fixed
+
+- **`DashX.configure()` now opens encrypted preferences and loads the stored identity off the main
+  thread, avoiding startup ANRs caused by a stalled Android Keystore**, including on background
+  process starts triggered by push notifications. Loading the offline event queue, replaying
+  pending notification tracking and discovering library info providers also moved to the
+  background.
+- **Calling `subscribe()` immediately after `reset()` or `unsubscribe()` now waits for pending
+  cleanup before requesting the current FCM token**, instead of being dropped. This applies to the
+  no-argument overload.
+- **`setIdentity()`, `setIdentityTokenProvider()`, `reset()`, `subscribe()`, `unsubscribe()`,
+  `SystemContext.fetchSystemContext()`, and `PermissionUtils` no longer block the main thread on
+  Keystore initialization.** Storage loads and writes run on a serialized background lane,
+  permission-rationale flags use dedicated plain `SharedPreferences` (with off-thread upgrade
+  migration), and advertising info is served from an in-memory cache.
+- **Eliminated duplicate advertising-info fetches at startup** in `SystemContext.configure()`.
+- **An account saved without an identity token while the Keystore was unavailable no longer picks
+  up the previous account's token** once encrypted storage opens again.
+- **Notification delivered, opened and dismissed statuses reported while the stored identity is
+  still loading are saved and sent once it has loaded**, rather than held only in memory.
+- **`subscribe()` after switching accounts with `setIdentity()` now registers the new account**,
+  where the same FCM token recorded for the previous account used to make it a no-op.
+- **A token provider registered just as another one's load starts is now asked for its token**,
+  instead of the connection staying in `Connecting`.
+- **Crash hardening.** A host callback that throws on an early-exit path, an `Error` from a missing
+  or conflicting optional dependency (ads identifier, crypto, Custom Tabs, Firebase), a notification
+  the system refuses to post, and a `click_action` that cannot be started are now caught and logged
+  instead of crashing the host. `DashXExceptionHandler` always hands the original crash on to the
+  previous handler.
+- **`configure()` before the first unlock**, in an app started by a direct-boot-aware component such
+  as a push, no longer crashes: it is held back and runs once the device is unlocked, so the stored
+  identity is loaded rather than replaced by an empty one.
+- **`kotlinx-serialization-json` is now on your app's compile classpath.** The CMS, preferences and
+  chat methods take and return `JsonObject`, which an app could not build or read without declaring
+  the library itself.
+- **`uploadAsset()` now resolves the file's MIME type from its name.** It asked the content resolver
+  about a `file://` URI, which has no type to report, so every upload ended in an error.
+
 ## [1.7.0] — 2026-12-01
 
 ### Added
