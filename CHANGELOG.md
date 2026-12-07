@@ -57,6 +57,9 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 - **`configure()` before the first unlock**, in an app started by a direct-boot-aware component such
   as a push, no longer crashes: it is held back and runs once the device is unlocked, so the stored
   identity is loaded rather than replaced by an empty one.
+- **`kotlinx-serialization-json` is now on your app's compile classpath.** The CMS, preferences and
+  chat methods take and return `JsonObject`, which an app could not build or read without declaring
+  the library itself.
 - **`uploadAsset()` now resolves the file's MIME type from its name.** It asked the content resolver
   about a `file://` URI, which has no type to report, so every upload ended in an error.
 
