@@ -49,6 +49,16 @@ All notable changes to `dashx-android` are documented in this file. Format loose
   where the same FCM token recorded for the previous account used to make it a no-op.
 - **A token provider registered just as another one's load starts is now asked for its token**,
   instead of the connection staying in `Connecting`.
+- **Crash hardening.** A host callback that throws on an early-exit path, an `Error` from a missing
+  or conflicting optional dependency (ads identifier, crypto, Custom Tabs, Firebase), a notification
+  the system refuses to post, and a `click_action` that cannot be started are now caught and logged
+  instead of crashing the host. `DashXExceptionHandler` always hands the original crash on to the
+  previous handler.
+- **`configure()` before the first unlock**, in an app started by a direct-boot-aware component such
+  as a push, no longer crashes: it is held back and runs once the device is unlocked, so the stored
+  identity is loaded rather than replaced by an empty one.
+- **`uploadAsset()` now resolves the file's MIME type from its name.** It asked the content resolver
+  about a `file://` URI, which has no type to report, so every upload ended in an error.
 
 ## [1.7.0] — 2026-12-01
 

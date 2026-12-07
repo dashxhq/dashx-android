@@ -13,6 +13,7 @@ import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import com.dashx.android.DashX
 import com.dashx.android.DashXLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 object PermissionUtils {
@@ -47,6 +48,9 @@ object PermissionUtils {
             return
         }
 
+        // A dialog shown on an activity that is going away throws BadTokenException.
+        if (activity.isFinishing || activity.isDestroyed) return
+
         val permissionName =
             permission.substringAfterLast(".").lowercase().replaceFirstChar { it.titlecase() }
 
@@ -60,7 +64,7 @@ object PermissionUtils {
                     markPermissionAsAskedTwice(activity, permission)
                     ActivityCompat.requestPermissions(activity, arrayOf(permission), requestCode)
                 })
-                show()
+                showSafely()
             }
         } else {
             val flags = flagPreferences(activity)
@@ -82,7 +86,16 @@ object PermissionUtils {
             setPositiveButton("Proceed", DialogInterface.OnClickListener { dialog, id ->
                 goToAppSettings(activity)
             })
+            showSafely()
+        }
+    }
+
+    /** A window token that is gone or not attached yet makes show() throw BadTokenException. */
+    private fun AlertDialog.Builder.showSafely() {
+        try {
             show()
+        } catch (t: Throwable) {
+            DashXLog.e(tag, "Failed to show the permission dialog: ${t.message}")
         }
     }
 
@@ -109,17 +122,20 @@ object PermissionUtils {
                 )
                 flagPreferences(appContext).getBoolean(permission, false) ||
                     encrypted.getBooleanOrDefault(permission, false)
-            } catch (e: Exception) {
-                DashXLog.e(tag, "Failed to read the stored permission flags: ${e.message}")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                DashXLog.e(tag, "Failed to read the stored permission flags: ${t.message}")
                 false
             }
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                if (askedTwice) {
-                    showSettingsDialog(activity, permissionName)
-                } else {
-                    ActivityCompat.requestPermissions(activity, arrayOf(permission), requestCode)
-                }
+                runCatching {
+                    if (askedTwice) {
+                        showSettingsDialog(activity, permissionName)
+                    } else {
+                        ActivityCompat.requestPermissions(activity, arrayOf(permission), requestCode)
+                    }
+                }.onFailure { DashXLog.e(tag, "Failed to request the permission: ${it.message}") }
             }
         }
     }
@@ -177,7 +193,11 @@ object PermissionUtils {
         )
         intent.addCategory(Intent.CATEGORY_DEFAULT)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (t: Throwable) {
+            DashXLog.e(tag, "Failed to open the app settings: ${t.message}")
+        }
     }
 
     private fun markPermissionAsAskedTwice(activity: Activity, permission: String) {

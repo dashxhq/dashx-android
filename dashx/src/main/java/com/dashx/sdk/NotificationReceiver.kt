@@ -16,13 +16,32 @@ class NotificationReceiver : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        NotificationProcessor.handleClick(this, intent)
-        finish()
+        handleClickAndFinish(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        NotificationProcessor.handleClick(this, intent)
-        finish()
+        handleClickAndFinish(intent)
+    }
+
+    private fun handleClickAndFinish(intent: Intent?) {
+        try {
+            if (intent != null) NotificationProcessor.handleClick(this, intent)
+        } catch (t: Throwable) {
+            DashXLog.e("NotificationReceiver", "Failed to handle the notification tap: ${t.message}")
+        } finally {
+            finish()
+        }
+    }
+
+    /**
+     * Android 8.0 throws "Only fullscreen opaque activities can request orientation" for a
+     * translucent activity, as this one is, when a host forces an orientation on every activity.
+     */
+    override fun setRequestedOrientation(requestedOrientation: Int) {
+        try {
+            super.setRequestedOrientation(requestedOrientation)
+        } catch (_: IllegalStateException) {
+        }
     }
 }

@@ -18,7 +18,13 @@ object DashXBrowser {
      */
     fun openRichLanding(context: Context, url: String) {
         val uri = Uri.parse(url.trim())
-        val packageName = CustomTabsClient.getPackageName(context, null)
+        // Resolved inside a guard as well: the Custom Tabs library may be excluded by the host.
+        val packageName = try {
+            CustomTabsClient.getPackageName(context, null)
+        } catch (e: Throwable) {
+            DashXLog.e("DashXBrowser", "Custom Tabs unavailable: ${e.message}; falling back to ACTION_VIEW")
+            null
+        }
         if (packageName != null) {
             // launchUrl() ultimately calls startActivity() and can throw
             // (e.g. the resolved provider was disabled/uninstalled since

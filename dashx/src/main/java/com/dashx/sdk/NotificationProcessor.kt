@@ -140,7 +140,12 @@ class NotificationProcessor {
             val actionIntent = Intent(clickAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val resolved = actionIntent.resolveActivity(context.packageManager)
             if (resolved != null) {
-                context.startActivity(actionIntent)
+                try {
+                    context.startActivity(actionIntent)
+                } catch (t: Throwable) {
+                    // Resolved, yet not startable: a permission-gated or non-exported activity.
+                    DashXLog.e(tag, "Cannot start the Activity for click_action $clickAction: ${t.message}")
+                }
             } else {
                 DashXLog.e(tag, "No Activity found for click_action: $clickAction")
             }

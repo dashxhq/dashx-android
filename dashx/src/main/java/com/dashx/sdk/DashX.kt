@@ -1,10 +1,14 @@
 package com.dashx.android
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageInfo
 import android.net.Uri
 import android.os.Build
+import android.os.UserManager
 import android.provider.Settings
 import androidx.core.content.pm.PackageInfoCompat
 import com.apollographql.apollo.ApolloCall
@@ -561,6 +565,15 @@ class DashX {
             callbackDispatcher: CoroutineDispatcher? = null
         ) {
             val appContext = context.applicationContext ?: context
+            if (!isUserUnlocked(appContext)) {
+                DashXLog.e(tag, "configure() called before the first unlock; deferred until the device is unlocked")
+                deferConfigureUntilUnlocked(appContext) {
+                    init(appContext, publicKey, baseURI, targetEnvironment, callbackDispatcher)
+                }
+                return
+            }
+            // This call, not the unlock broadcast, may be the first to run after the unlock.
+            takeDeferredConfigure()
             this.baseURI = baseURI
             this.publicKey = publicKey
             this.targetEnvironment = targetEnvironment
@@ -569,7 +582,10 @@ class DashX {
 
             // A small plain file, not the Keystore-backed one, so it stays on this thread and every
             // campaign call keeps its order.
-            campaignSession.attach(CampaignSession.preferences(appContext))
+            // Unavailable before the first unlock in a direct-boot-aware host: the campaign then
+            // lives in memory until the next configure().
+            runCatching { campaignSession.attach(CampaignSession.preferences(appContext)) }
+                .onFailure { DashXLog.e(tag, "Failed to attach the campaign session: ${it.message}") }
             SystemContext.setContext(appContext)
             createGraphqlClient()
             installEventQueueReplay()
@@ -585,15 +601,27 @@ class DashX {
                     // Held back until the queue's file is attached, so an event queued meanwhile
                     // is sent after the saved ones, not before them.
                     EventQueue.shared().deferFlushUntilConfigured()
+                    // While configure() was held back for the unlock the account was already
+                    // loading, so an identity the host set, a logout or a reset() made meanwhile
+                    // followed the rules of a load in flight. This load carries on from there,
+                    // measured from the account as it stood when it was held back, and what
+                    // could not be saved then is saved now.
+                    // Taken here, under the lock the session is created under, by whichever
+                    // configure() creates it: the unlock broadcast's or one the host calls.
+                    val heldBack = heldBackAt?.takeIf { !current.storageResolved }
+                    heldBackAt = null
+                    val changedWhileHeldBack = heldBack != null &&
+                        (current.identityRevision != heldBack.identityRevision ||
+                            current.anonymousUidRevision != heldBack.anonymousUidRevision)
                     val startSnapshot = current.copy(
                         configureGeneration = current.configureGeneration + 1,
-                        storage = StorageState.LOADING_UNTOUCHED
+                        storage = if (heldBack != null) current.storage else StorageState.LOADING_UNTOUCHED
                     )
                     account.set(startSnapshot)
                     val newSession = StorageSession(
                         configureGeneration = startSnapshot.configureGeneration,
-                        initIdentityRevision = startSnapshot.identityRevision,
-                        initAnonymousUidRevision = startSnapshot.anonymousUidRevision,
+                        initIdentityRevision = (heldBack ?: startSnapshot).identityRevision,
+                        initAnonymousUidRevision = (heldBack ?: startSnapshot).anonymousUidRevision,
                         ready = CompletableDeferred(),
                         eventQueueAttached = CompletableDeferred()
                     )
@@ -603,6 +631,7 @@ class DashX {
                     // its save: no save can reach the storage lane ahead of this load.
                     val sessionScope = coroutineScope
                     storageScope.launch { loadFromStorage(appContext, startSnapshot, newSession, sessionScope) }
+                    if (changedWhileHeldBack) saveToStorage(startSnapshot)
                     // Set here, not after the load: a push or a notification tap arriving while
                     // the Keystore is slow must find a configured SDK. And set last: whoever
                     // sees the SDK configured also sees the session it has to wait on.
@@ -632,7 +661,7 @@ class DashX {
                         runCatching { EventQueue.shared().configure(appContext) }
                             .onFailure { DashXLog.e(tag, "Failed to configure event queue: ${it.message}") }
                         EventQueue.shared().flush()
-                        PendingNotificationTracker.flush(appContext, replayIdentity = loaded.uid to loaded.anonymousUid)
+                        flushPendingNotifications(appContext, loaded)
                     }
                 }
             }
@@ -691,6 +720,85 @@ class DashX {
                 // signed in or reset to since, and a provider registered meanwhile is still asked.
                 StoredIdentity(null, startSnapshot.uid, startSnapshot.anonymousUid, startSnapshot.identityToken)
             }
+
+        /**
+         * Whether credential-protected storage is available. It is not before the first unlock,
+         * when a direct-boot-aware component, such as Firebase's for a push, has started the
+         * process: every preference file the SDK keeps is out of reach until then.
+         */
+        internal var isUserUnlocked: (Context) -> Boolean = { ctx ->
+            runCatching { ctx.getSystemService(UserManager::class.java)?.isUserUnlocked }.getOrNull() ?: true
+        }
+
+        private val unlockLock = Any()
+        private var configureAfterUnlock: (() -> Unit)? = null
+        private var unlockReceiver: BroadcastReceiver? = null
+        private var unlockReceiverContext: Context? = null
+
+        /**
+         * The account when configure() was first held back for the unlock; an identity set since
+         * then is kept. Guarded by [identityLock], and consumed by the configure() that creates
+         * the storage session.
+         */
+        private var heldBackAt: AccountSnapshot? = null
+
+        /**
+         * Holds configure() back until the first unlock. Configured now, the SDK would load an empty
+         * identity and keep it for the life of the process, leaving a signed-in user anonymous
+         * after the unlock. Until then the SDK is unconfigured, as before configure().
+         */
+        private fun deferConfigureUntilUnlocked(appContext: Context, configure: () -> Unit) {
+            synchronized(identityLock) {
+                if (heldBackAt == null) {
+                    // Loading from here on, though nothing can be read yet: an identity change made
+                    // before the unlock is then judged against what is stored, not against the
+                    // empty account in memory.
+                    val current = account.get()
+                    heldBackAt =
+                        if (!current.storageResolved) current
+                        else current.copy(storage = StorageState.LOADING_UNTOUCHED).also { account.set(it) }
+                }
+            }
+            synchronized(unlockLock) {
+                configureAfterUnlock = configure
+                if (unlockReceiver == null) {
+                    val receiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) = resumeDeferredConfigure()
+                    }
+                    runCatching {
+                        val filter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                        } else {
+                            appContext.registerReceiver(receiver, filter)
+                        }
+                        unlockReceiver = receiver
+                        unlockReceiverContext = appContext
+                    }.onFailure { DashXLog.e(tag, "Failed to wait for the unlock: ${it.message}") }
+                }
+            }
+            // Unlocked between the check and the registration: the broadcast has gone by.
+            if (isUserUnlocked(appContext)) resumeDeferredConfigure()
+        }
+
+        /** Takes the configure() held back, and stops waiting for the unlock. */
+        private fun takeDeferredConfigure(): (() -> Unit)? = synchronized(unlockLock) {
+            unlockReceiver?.let { receiver ->
+                runCatching { unlockReceiverContext?.unregisterReceiver(receiver) }
+            }
+            unlockReceiver = null
+            unlockReceiverContext = null
+            configureAfterUnlock.also { configureAfterUnlock = null }
+        }
+
+        internal fun resumeDeferredConfigure() {
+            val configure = takeDeferredConfigure() ?: return
+            try {
+                configure()
+            } catch (t: Throwable) {
+                DashXLog.e(tag, "Failed to configure after the unlock: ${t.message ?: t::class.java.simpleName}")
+            }
+        }
 
         /**
          * Loads the stored identity on the storage lane and publishes it, unless the host set one
@@ -858,7 +966,7 @@ class DashX {
                 if (account.get().configureGeneration != session.configureGeneration) return@launch
                 getAdvertisingInfo(appContext)
                 // Recorded before configure(), so for the stored account, whoever has signed in since.
-                PendingNotificationTracker.flush(appContext, replayIdentity = loaded.uid to loaded.anonymousUid)
+                flushPendingNotifications(appContext, loaded)
                 session.eventQueueAttached.await()
                 EventQueue.shared().flush()
             }
@@ -1297,7 +1405,9 @@ class DashX {
             if (options == null) {
                 DashXLog.e(tag, "Cannot be called with null, pass options: object")
                 // A validation failure still yields a Job the suspend wrapper can observe.
-                return coroutineScope.launch(callbackDispatcher) { onError?.invoke(DashXError.NetworkError("identify() requires a non-null options map")) }
+                return coroutineScope.launch(callbackDispatcher) {
+                    hostCallback { onError?.invoke(DashXError.NetworkError("identify() requires a non-null options map")) }
+                }
             }
 
             // Copied on the caller's thread: when storage is still loading the request is built later.
@@ -1812,12 +1922,14 @@ class DashX {
          * After calling this, [configure] must be called again before using the SDK.
          */
         fun shutdown() {
+            takeDeferredConfigure()
             val pendingTerminations: List<() -> Unit>
             val endedStorageSession: StorageSession
             val cancelledTokenLoad: CompletableDeferred<String?>?
             synchronized(identityLock) {
                 // Flip first so a concurrent notification treats the SDK as unconfigured until configure() reruns.
                 configured = false
+                heldBackAt = null
                 // A storage load still running belongs to the session ending here: the bumped
                 // generation keeps it from publishing, and nothing is left waiting on it.
                 val current = account.get()
@@ -1894,7 +2006,7 @@ class DashX {
             val urnArray = urn.split('/')
             if (urnArray.size < 2 || urnArray[0].isEmpty() || urnArray[1].isEmpty()) {
                 coroutineScope.launch(callbackDispatcher) {
-                    onError(DashXError.NetworkError("URN must be of form: {resource}/{recordId}"))
+                    hostCallback { onError(DashXError.NetworkError("URN must be of form: {resource}/{recordId}")) }
                 }
                 return
             }
@@ -1916,7 +2028,7 @@ class DashX {
             val urnArray = urn.split('/')
             if (urnArray.size < 2 || urnArray[0].isEmpty() || urnArray[1].isEmpty()) {
                 return coroutineScope.launch(callbackDispatcher) {
-                    onError(DashXError.NetworkError("URN must be of form: {resource}/{recordId}"))
+                    hostCallback { onError(DashXError.NetworkError("URN must be of form: {resource}/{recordId}")) }
                 }
             }
             return fetchRecordFromParts(urnArray[0], urnArray[1], preview, language, fields, include, exclude, onSuccess, onError)
@@ -2022,7 +2134,7 @@ class DashX {
             val (session, wasReady, snapshot) = captureCall()
             if (wasReady) {
                 val uid = snapshot.uid ?: run {
-                    coroutineScope.launch(callbackDispatcher) { onError(DashXError.NotIdentified()) }
+                    coroutineScope.launch(callbackDispatcher) { hostCallback { onError(DashXError.NotIdentified()) } }
                     return
                 }
                 block(uid)
@@ -2065,15 +2177,14 @@ class DashX {
             onError: (error: DashXError) -> Unit
         ) {
             val ctx = context ?: run {
-                coroutineScope.launch(callbackDispatcher) { onError(DashXError.NotConfigured()) }
+                coroutineScope.launch(callbackDispatcher) { hostCallback { onError(DashXError.NotConfigured()) } }
                 return
             }
             val name = file.name
             val size = file.length().toInt()
-            val uri = Uri.fromFile(file)
-            val mimeType = ctx.contentResolver.getType(uri) ?: run {
+            val mimeType = mimeTypeOf(ctx, file) ?: run {
                 coroutineScope.launch(callbackDispatcher) {
-                    onError(DashXError.AssetError("Could not determine MIME type for file"))
+                    hostCallback { onError(DashXError.AssetError("Could not determine MIME type for file")) }
                 }
                 return
             }
@@ -2089,24 +2200,41 @@ class DashX {
             )
 
             coroutineScope.launch {
-                val response = apolloClient.mutation(mutation).execute()
-                val hasErrors = withContext(callbackDispatcher) {
-                    hasApolloErrors(response.errors, response.exception, onError)
-                }
-                if (hasErrors) return@launch
-                val prepareAssetResponse = response.data?.prepareAsset?.`data`?.let {
-                    json.decodeFromJsonElement<PrepareAssetResponse>(it)
-                }
-                if (prepareAssetResponse?.upload != null) {
-                    writeFileToUrl(
-                        file,
-                        prepareAssetResponse.upload.url,
-                        response.data?.prepareAsset?.id?.toString() ?: "",
-                        onSuccess,
-                        onError
-                    )
+                try {
+                    val response = apolloClient.mutation(mutation).execute()
+                    var failure: DashXError? = null
+                    if (hasApolloErrors(response.errors, response.exception) { failure = it }) {
+                        val error = failure ?: DashXError.AssetError("Failed to prepare the asset upload")
+                        deliverToHost { onError(error) }
+                        return@launch
+                    }
+                    val prepareAssetResponse = response.data?.prepareAsset?.`data`?.let {
+                        json.decodeFromJsonElement<PrepareAssetResponse>(it)
+                    }
+                    if (prepareAssetResponse?.upload != null) {
+                        writeFileToUrl(
+                            file,
+                            mimeType,
+                            prepareAssetResponse.upload.url,
+                            response.data?.prepareAsset?.id?.toString() ?: "",
+                            onSuccess,
+                            onError
+                        )
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    // The request, the upload and the decoding of what the server answers can all
+                    // throw, on a scope with no handler: reported, never left to crash the host.
+                    val message = "Asset upload failed: ${t.message ?: t::class.java.simpleName}"
+                    DashXLog.e(tag, message)
+                    deliverToHost { onError(DashXError.AssetError(message)) }
                 }
             }
+        }
+
+        /** Runs host code on the callback dispatcher; a throw from it is logged, not propagated. */
+        private suspend fun deliverToHost(block: () -> Unit) {
+            withContext(callbackDispatcher) { hostCallback(block) }
         }
 
         fun fetchAsset(
@@ -2141,6 +2269,8 @@ class DashX {
 
         private suspend fun writeFileToUrl(
             file: File,
+            /** The type the upload was prepared with: the stored object is served back under it. */
+            mimeType: String,
             url: String,
             id: String,
             onSuccess: (result: com.dashx.android.data.Asset) -> Unit,
@@ -2152,10 +2282,7 @@ class DashX {
                     connection.apply {
                         doOutput = true
                         requestMethod = RequestType.PUT
-                        setRequestProperty(
-                            FileConstants.CONTENT_TYPE,
-                            getFileContentType(context, file)
-                        )
+                        setRequestProperty(FileConstants.CONTENT_TYPE, mimeType)
                         setRequestProperty("x-goog-meta-origin-id", id)
                     }
 
@@ -2166,15 +2293,10 @@ class DashX {
                     }
 
                     if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                        asset(
-                            id,
-                            onSuccess = { r -> coroutineScope.launch(callbackDispatcher) { onSuccess(r) } },
-                            onError = { e -> coroutineScope.launch(callbackDispatcher) { onError(e) } }
-                        )
+                        asset(id, onSuccess, onError)
                     } else {
-                        withContext(callbackDispatcher) {
-                            onError(DashXError.AssetError("Upload failed with HTTP ${connection.responseCode}"))
-                        }
+                        val error = DashXError.AssetError("Upload failed with HTTP ${connection.responseCode}")
+                        deliverToHost { onError(error) }
                     }
                 } finally {
                     connection.disconnect()
@@ -2189,16 +2311,18 @@ class DashX {
         ) {
             val query = AssetQuery(id = id)
             val response = apolloClient.query(query).execute()
-            val dispatchedOnError: (DashXError) -> Unit = { e ->
-                coroutineScope.launch(callbackDispatcher) { onError(e) }
+            var failure: DashXError? = null
+            if (hasApolloErrors(response.errors, response.exception) { failure = it }) {
+                val error = failure ?: DashXError.AssetError("Failed to read the uploaded asset")
+                deliverToHost { onError(error) }
+                return
             }
-            if (hasApolloErrors(response.errors, response.exception, dispatchedOnError)) return
 
             val responseAsset = response.data?.asset
             if (responseAsset?.uploadStatus != AssetUploadStatus.UPLOADED && pollCounter.get() <= maxPollRetries) {
                 delay(pollIntervalMs)
                 pollCounter.incrementAndGet()
-                asset(id, onSuccess, dispatchedOnError)
+                asset(id, onSuccess, onError)
             } else {
                 pollCounter.set(1)
                 val responseJsonObject = JSONObject().apply {
@@ -2218,7 +2342,7 @@ class DashX {
                     uploadAsset.url = generateMuxVideoUrl(uploadAsset.playbackIds[0].id)
                 }
 
-                withContext(callbackDispatcher) { onSuccess(decodedAsset) }
+                deliverToHost { onSuccess(decodedAsset) }
             }
         }
 
@@ -2246,7 +2370,7 @@ class DashX {
             if (!isConfigured()) {
                 DashXLog.e(tag, "track() called before configure(); dropping event '$event'")
                 // Signal onError or the trackAsync() suspend wrapper hangs forever awaiting a callback.
-                return coroutineScope.launch(callbackDispatcher) { onError?.invoke(DashXError.NotConfigured()) }
+                return coroutineScope.launch(callbackDispatcher) { hostCallback { onError?.invoke(DashXError.NotConfigured()) } }
             }
             // Captured on the caller's thread so a setIdentity() or reset() right after track()
             // does not change whose event this is, and the event keeps the time track() was called.
@@ -2308,10 +2432,10 @@ class DashX {
                 return
             }
 
-            val jsonData =
-                data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
-
             try {
+                val jsonData =
+                    data?.toMap()?.let { Json.parseToJsonElement(JSONObject(it).toString()).jsonObject }
+
                 // Everything that can wait on storage is inside the timeout: this runs in the
                 // uncaught-exception handler, and a slow Keystore must not hold a crashing process.
                 runBlocking(Dispatchers.IO) {
@@ -2338,8 +2462,9 @@ class DashX {
                         apolloClient.mutation(mutation).execute()
                     }
                 }
-            } catch (e: Exception) {
-                DashXLog.e(tag, "Failed to track event synchronously: ${e.message}")
+            } catch (t: Throwable) {
+                // Errors too: this runs while the process is crashing, and must not replace that crash.
+                DashXLog.e(tag, "Failed to track event synchronously: ${t.message}")
             }
         }
 
@@ -2501,6 +2626,24 @@ class DashX {
         internal fun isConfigured(): Boolean = configured
 
         /**
+         * Runs on a service, receiver or activity thread, where a throw crashes the host: the
+         * preference files are unavailable before the first unlock in a direct-boot-aware host.
+         */
+        private inline fun persistForReplay(block: () -> Unit) {
+            try {
+                block()
+            } catch (t: Throwable) {
+                DashXLog.e(tag, "Failed to persist for replay: ${t.message ?: t::class.java.simpleName}")
+            }
+        }
+
+        private fun flushPendingNotifications(appContext: Context, loaded: LoadedStorage) {
+            runCatching {
+                PendingNotificationTracker.flush(appContext, replayIdentity = loaded.uid to loaded.anonymousUid)
+            }.onFailure { DashXLog.e(tag, "Failed to replay pending notification tracking: ${it.message}") }
+        }
+
+        /**
          * Tracks when configured, else persists for replay after [configure]. [context] is passed in
          * because the `context` field is null before configure() at these (Activity/Service/Receiver)
          * call sites.
@@ -2514,7 +2657,7 @@ class DashX {
                 trackMessage(id, status)
             } else {
                 DashXLog.d(tag, "DashX not ready; deferring trackMessage($status) for '$id'")
-                PendingNotificationTracker.enqueueMessage(context, id, status)
+                persistForReplay { PendingNotificationTracker.enqueueMessage(context, id, status) }
             }
         }
 
@@ -2540,9 +2683,12 @@ class DashX {
             } else {
                 DashXLog.d(tag, "DashX not configured; deferring notification-navigation event")
                 // The event keeps the campaign of the tap, as the web SDK's events keep theirs.
-                campaignSession.attach(CampaignSession.preferences(context))
+                // Each on its own: without its file the campaign is still taken up in memory.
+                persistForReplay { campaignSession.attach(CampaignSession.preferences(context)) }
                 val campaign = campaignSession.touch(now, landing = landing)
-                PendingNotificationTracker.enqueueEvent(context, EVENT_NOTIFICATION_NAVIGATED, data, campaign)
+                persistForReplay {
+                    PendingNotificationTracker.enqueueEvent(context, EVENT_NOTIFICATION_NAVIGATED, data, campaign)
+                }
             }
         }
 
@@ -2628,12 +2774,14 @@ class DashX {
                 DashXLog.d(tag, "DashX not configured; deferring deep-link event")
                 // Saved now, so the campaign outlives a process that ends before configure(), and
                 // kept with the event, as the web SDK's events keep the campaign they were tracked with.
-                campaignSession.attach(CampaignSession.preferences(context))
+                persistForReplay { campaignSession.attach(CampaignSession.preferences(context)) }
                 val campaign = campaignSession.touch(
                     System.currentTimeMillis(),
                     landing = CampaignSession.campaignFromUrl(uri.toString())
                 )
-                PendingNotificationTracker.enqueueEvent(context, EVENT_DEEP_LINK_OPENED, data, campaign)
+                persistForReplay {
+                    PendingNotificationTracker.enqueueEvent(context, EVENT_DEEP_LINK_OPENED, data, campaign)
+                }
             }
         }
 
@@ -2667,9 +2815,11 @@ class DashX {
         private fun defaultPushSubscriptionCalls() = PushSubscriptionCalls(
             isFirebaseAvailable = {
                 try {
-                    Class.forName("com.google.firebase.messaging.FirebaseMessaging")
+                    // Looked up without initializing it: a broken Firebase setup must not throw
+                    // into subscribe(), unsubscribe() or reset().
+                    Class.forName("com.google.firebase.messaging.FirebaseMessaging", false, DashX::class.java.classLoader)
                     true
-                } catch (_: ClassNotFoundException) {
+                } catch (_: Throwable) {
                     false
                 }
             },
@@ -3219,7 +3369,9 @@ class DashX {
                 DashXLog.e(tag, "Firebase is not available. Add firebase-messaging to your dependencies.")
                 onError?.let {
                     coroutineScope.launch(callbackDispatcher) {
-                        it(DashXError.NotConfigured("Firebase is not available. Add firebase-messaging to your dependencies."))
+                        hostCallback {
+                            it(DashXError.NotConfigured("Firebase is not available. Add firebase-messaging to your dependencies."))
+                        }
                     }
                 }
                 return
@@ -3228,7 +3380,7 @@ class DashX {
             val ctx = context ?: run {
                 DashXLog.e(tag, "unsubscribe: context is null, configure() must be called first")
                 onError?.let {
-                    coroutineScope.launch(callbackDispatcher) { it(DashXError.NotConfigured()) }
+                    coroutineScope.launch(callbackDispatcher) { hostCallback { it(DashXError.NotConfigured()) } }
                 }
                 return
             }

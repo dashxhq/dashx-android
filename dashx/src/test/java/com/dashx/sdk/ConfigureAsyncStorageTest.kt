@@ -33,6 +33,7 @@ import com.dashx.android.utils.SystemContextConstants.ADVERTISING_ID
 import com.dashx.android.utils.SystemContextConstants.ADVERTISING_INFO_FETCHED
 import com.dashx.android.utils.SystemContextConstants.AD_TRACKING_ENABLED
 import com.dashx.android.utils.dashXSharedPreferencesOpenedPrimaryStore
+import com.dashx.android.utils.getStringOrNull
 import com.dashx.android.utils.hydrateAdvertisingInfoCache
 import com.dashx.android.utils.migrateLegacyPrefs
 import com.dashx.android.utils.resetDashXSharedPreferencesForTesting
@@ -65,6 +66,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -1661,6 +1663,250 @@ class ConfigureAsyncStorageTest {
         awaitUntil("the provider's token") { DashX.getIdentityToken() == "tokA" }
         assertEquals("A", DashX.account.get().uid)
         assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun aHostCallbackThatThrows_onAnEarlyExit_doesNotReachTheUncaughtExceptionHandler() {
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, t -> uncaught.add(t) }
+        val called = AtomicInteger(0)
+        val throwing: (DashXError) -> Unit = {
+            called.incrementAndGet()
+            throw IllegalStateException("thrown by the host")
+        }
+        try {
+            DashX.track("before configure", onError = throwing)
+            DashX.identify(null, onError = throwing)
+            DashX.fetchRecord("malformed", onSuccess = {}, onError = throwing)
+            DashX.fetchStoredPreferences(onSuccess = {}, onError = throwing)
+
+            awaitUntil("the callbacks") { called.get() == 4 }
+            Thread.sleep(150)
+            assertTrue("uncaught: $uncaught", uncaught.isEmpty())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
+    /** Runs [block] and fails if anything reaches the default uncaught-exception handler meanwhile. */
+    private fun expectingNoUncaughtException(block: () -> Unit) {
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, t -> uncaught.add(t) }
+        try {
+            block()
+            Thread.sleep(150)
+            assertTrue("uncaught: $uncaught", uncaught.isEmpty())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
+    @Test
+    fun configureBeforeTheFirstUnlock_isHeldBack_andLoadsTheStoredIdentityOnceUnlocked() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            assertFalse("not configured on an empty identity", DashX.isConfigured())
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+            releaseStorage()
+
+            assertTrue(DashX.isConfigured())
+            assertEquals("A", DashX.account.get().uid)
+            assertEquals("tokenA", DashX.getIdentityToken())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun anIdentitySetBeforeTheFirstUnlock_isKeptAndSaved_notReplacedByTheStoredAccount() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.setIdentity("B", "tokB")
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+            releaseStorage()
+            drainStorageLane()
+
+            assertEquals("B", DashX.account.get().uid)
+            assertEquals("tokB", DashX.getIdentityToken())
+            assertEquals("B", storedUid())
+            assertEquals("tokB", storedToken())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun aResetBeforeTheFirstUnlock_isKeptAndSaved_notUndoneByTheStoredAccount() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.reset()
+            val rotatedAnonymousUid = DashX.account.get().anonymousUid
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+            releaseStorage()
+            drainStorageLane()
+
+            assertNull(DashX.account.get().uid)
+            assertNull(DashX.getIdentityToken())
+            assertEquals(rotatedAnonymousUid, DashX.account.get().anonymousUid)
+            assertNull(storedUid())
+            assertNull(storedToken())
+            assertEquals(rotatedAnonymousUid, storedAnonymousUid())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun aLogoutBeforeTheFirstUnlock_isCarriedOut_thoughTheAccountInMemoryWasAlreadyEmpty() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.setIdentity(null, null)
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+            releaseStorage()
+            drainStorageLane()
+
+            assertNull(DashX.account.get().uid)
+            assertNull(DashX.getIdentityToken())
+            assertNull(storedUid())
+            assertNull(storedToken())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun theStoredUserNamedWithoutATokenBeforeTheFirstUnlock_keepsTheStoredToken() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.setIdentity("A", null)
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+            releaseStorage()
+            drainStorageLane()
+
+            assertEquals("A", DashX.account.get().uid)
+            assertEquals("tokenA", DashX.getIdentityToken())
+            assertEquals("tokenA", storedToken())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun aConfigureCalledAfterTheUnlock_beforeTheBroadcast_stillKeepsTheIdentitySetWhileLocked() {
+        store("A", "anon-A", "tokenA")
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.setIdentity("B", "tokB")
+
+            unlocked.set(true)
+            configure()
+            releaseStorage()
+            drainStorageLane()
+            DashX.resumeDeferredConfigure()
+
+            assertEquals("B", DashX.account.get().uid)
+            assertEquals("tokB", DashX.getIdentityToken())
+            assertEquals("B", storedUid())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun aShutdownBeforeTheFirstUnlock_dropsTheConfigureHeldBack() {
+        val unlocked = AtomicBoolean(false)
+        val previous = DashX.isUserUnlocked
+        DashX.isUserUnlocked = { unlocked.get() }
+        try {
+            configure()
+            DashX.shutdown()
+
+            unlocked.set(true)
+            DashX.resumeDeferredConfigure()
+
+            assertFalse(DashX.isConfigured())
+        } finally {
+            DashX.isUserUnlocked = previous
+        }
+    }
+
+    @Test
+    fun aLinkageErrorOpeningThePreferences_keepsTheIdentityInMemory_andCrashesNothing() {
+        resetDashXSharedPreferencesForTesting { throw NoClassDefFoundError("a crypto library the host replaced") }
+        expectingNoUncaughtException {
+            configure()
+            awaitUntil("the load") { DashX.isStorageReady() }
+
+            DashX.setIdentity("A", "tokA")
+            DashX.track("event")
+            drainStorageLane()
+
+            assertEquals("A", DashX.account.get().uid)
+            assertEquals("tokA", DashX.getIdentityToken())
+        }
+    }
+
+    @Test
+    fun aPreferenceThatCannotBeReadForAnError_isKept_whereAnUndecryptableOneIsDropped() {
+        val stored = InMemorySharedPreferences()
+        stored.values["key"] = "value"
+        val failing = object : SharedPreferences by stored {
+            override fun getString(key: String?, defValue: String?): String? =
+                throw NoClassDefFoundError("a crypto library the host replaced")
+        }
+
+        assertNull(failing.getStringOrNull("key"))
+
+        assertEquals("says nothing about what is stored", "value", stored.values["key"])
+    }
+
+    @Test
+    fun theCrashHandler_handsTheCrashOnToTheHandlerBeforeIt() {
+        val handedOn = AtomicReference<Throwable?>(null)
+        val handler = DashXExceptionHandler { _, t -> handedOn.set(t) }
+        // Reporting this crash fails, with an Error, as it reads the message.
+        val crash = object : Throwable() {
+            override val message: String? get() = throw OutOfMemoryError("while reporting the crash")
+        }
+
+        handler.uncaughtException(Thread.currentThread(), crash)
+
+        assertSame(crash, handedOn.get())
     }
 
     // ---- a logout the process may not outlive ----

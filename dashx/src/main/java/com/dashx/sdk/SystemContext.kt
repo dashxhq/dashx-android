@@ -82,7 +82,8 @@ class SystemContext {
                         libraryName = it.name
                         libraryVersion = it.version
                     }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // ServiceConfigurationError, an Error, for a provider that cannot be loaded.
                 DashXLog.d("SystemContext", "No DashXLibraryInfoProvider found: ${e.message}")
             }
         }
@@ -203,24 +204,35 @@ class SystemContext {
         put(LIBRARY, library)
     }
 
+    /**
+     * One entry of the system context as JSON: empty before the first [fetchSystemContext], and a
+     * single value, such as the locale, under its own key.
+     */
+    private fun section(key: String): JSONObject =
+        when (val value = systemContextHashMap[key]) {
+            null -> JSONObject()
+            is Map<*, *> -> JSONObject(value)
+            else -> JSONObject(mapOf(key to value.toString()))
+        }
+
     fun getNetworkInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[NETWORK] as Map<String, Any>)
+        return section(NETWORK)
     }
 
     fun getDeviceInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[DEVICE] as Map<String, Any>)
+        return section(DEVICE)
     }
 
     fun getLocale(): JSONObject {
-        return JSONObject(systemContextHashMap[LOCALE] as Map<String, Any>)
+        return section(LOCALE)
     }
 
     fun getTimeZone(): JSONObject {
-        return JSONObject(systemContextHashMap[TIME_ZONE] as Map<String, Any>)
+        return section(TIME_ZONE)
     }
 
     fun getUserAgent(): JSONObject {
-        return JSONObject(systemContextHashMap[USER_AGENT] as Map<String, Any>)
+        return section(USER_AGENT)
     }
 
     fun getIpAddress(): JSONObject {
@@ -247,23 +259,23 @@ class SystemContext {
     }
 
     fun getAppInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[APP] as Map<String, Any>)
+        return section(APP)
     }
 
     fun getLibraryInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[LIBRARY] as Map<String, Any>)
+        return section(LIBRARY)
     }
 
     fun getOsInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[OS] as Map<String, Any>)
+        return section(OS)
     }
 
     fun getScreenInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[SCREEN] as Map<String, Any>)
+        return section(SCREEN)
     }
 
     fun getLocationInfo(): JSONObject {
-        return JSONObject(systemContextHashMap[LOCATION] as Map<String, Any>)
+        return section(LOCATION)
     }
 
     fun getSystemContext(): JSONObject {

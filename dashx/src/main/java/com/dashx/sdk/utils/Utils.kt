@@ -8,6 +8,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.webkit.MimeTypeMap
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
 import com.dashx.android.DashXLog
@@ -106,9 +107,11 @@ internal fun SharedPreferences.getLongOrDefault(key: String, default: Long): Lon
 private inline fun <T> SharedPreferences.readOrDrop(key: String, fallback: T, read: () -> T): T =
     try {
         read()
-    } catch (e: Exception) {
-        DashXLog.e(logText = "Dropping unreadable preference '$key': ${e.message}")
-        runCatching { edit().remove(key).apply() }
+    } catch (t: Throwable) {
+        DashXLog.e(logText = "Unreadable preference '$key': ${t.message}")
+        // Dropped only when the value itself is at fault, not for an Error such as a linkage
+        // failure or exhausted memory, which says nothing about what is stored.
+        if (t is Exception) runCatching { edit().remove(key).apply() }
         fallback
     }
 
@@ -127,7 +130,10 @@ private fun openDashXSharedPreferences(context: Context): SharedPreferences {
             dashXSharedPreferencesOpenedPrimaryStore = true
             return encryptedPrefs
         } catch (_: Exception) {
-            // Fall through to unencrypted SharedPreferences
+            // Fall through to unencrypted SharedPreferences. Not for an Error: a crypto library
+            // version conflict in the host surfaces as a LinkageError on every launch, and the
+            // identity token must not settle in the plaintext file for good. It propagates to
+            // the callers, which all catch it, and the identity then lives in memory.
             dashXSharedPreferencesOpenedPrimaryStore = false
         }
     } else {
@@ -163,9 +169,16 @@ internal fun migrateLegacyPrefs(legacyPrefs: SharedPreferences, encryptedPrefs: 
     legacyPrefs.edit().clear().apply()
 }
 
+/**
+ * The MIME type of [file], from its extension: the content resolver reports one for content://
+ * URIs only, not for the file:// URI of a plain file.
+ */
+internal fun mimeTypeOf(context: Context?, file: File): String? =
+    runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) }.getOrNull()
+        ?: runCatching { context?.contentResolver?.getType(Uri.fromFile(file)) }.getOrNull()
+
 fun getFileContentType(context: Context?, file: File): String {
-    val contentResolver = context?.contentResolver
-    val mimeType = contentResolver?.getType(Uri.fromFile(file))
+    val mimeType = mimeTypeOf(context, file)
     if (mimeType != null && mimeType.startsWith("image")) {
         return FileConstants.IMAGE_CONTENT_TYPE
     } else if (mimeType != null && mimeType.startsWith("video")) {
