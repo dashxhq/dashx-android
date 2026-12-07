@@ -1952,6 +1952,71 @@ class ConfigureAsyncStorageTest {
         assertTrue("cleared: ${logoutMarker()}", logoutMarker().isEmpty())
     }
 
+    /** A subscription whose advertising info has yet to be sent, recorded for [subscribedFor]; null leaves no record. */
+    private fun storeSubscriptionAwaitingBackfill(token: String, subscribedFor: String?) {
+        identityPrefs.values[SHARED_PREFERENCES_KEY_DEVICE_TOKEN] = token
+        identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_LIBRARY_VERSION] = BuildConfig.VERSION_NAME
+        subscribedFor?.let { identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID] = it }
+    }
+
+    @Test
+    fun theAdvertisingInfoBackfill_isSentForTheAccountTheTokenWasSubscribedFor() {
+        store("A", "anon-A", "tokenA")
+        storeSubscriptionAwaitingBackfill("fcm", subscribedFor = "A")
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        DashX.refreshSubscriptionDeviceInfo()
+
+        awaitUntil("the backfill") { subscribes.isNotEmpty() }
+        assertEquals("fcm" to "A", subscribes[0].input.value to subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun theAdvertisingInfoBackfill_isSentForAnAnonymousAccountRecordedAsSuch() {
+        store(null, "anon", null)
+        storeSubscriptionAwaitingBackfill("fcm", subscribedFor = "")
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        DashX.refreshSubscriptionDeviceInfo()
+
+        awaitUntil("the backfill") { subscribes.isNotEmpty() }
+        assertNull(subscribes[0].input.accountUid.getOrNull())
+    }
+
+    @Test
+    fun theAdvertisingInfoBackfill_isSkippedForAnAccountTheTokenWasNotSubscribedFor() {
+        store("B", "anon-B", "tokenB")
+        storeSubscriptionAwaitingBackfill("fcm", subscribedFor = "A")
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        DashX.refreshSubscriptionDeviceInfo()
+        settleSubscribes()
+
+        assertTrue("subscribed: ${subscribes.map { it.input.accountUid.getOrNull() }}", subscribes.isEmpty())
+        assertEquals("A", identityPrefs.values[SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID])
+    }
+
+    @Test
+    fun theAdvertisingInfoBackfill_isSkippedWhenNoAccountIsRecordedForTheToken() {
+        // Anonymous, so that a missing record taken for one of an anonymous account would send.
+        store(null, "anon", null)
+        storeSubscriptionAwaitingBackfill("fcm", subscribedFor = null)
+        acceptPushSubscriptions()
+        configure()
+        releaseStorage()
+
+        DashX.refreshSubscriptionDeviceInfo()
+        settleSubscribes()
+
+        assertTrue(subscribes.isEmpty())
+    }
+
     @Test
     fun anUnsubscribeAfterASwitchMadeWithoutASubscribe_isSentForTheAccountTheTokenWasSubscribedFor() {
         acceptPushSubscriptions()

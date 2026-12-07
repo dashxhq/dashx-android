@@ -2936,12 +2936,18 @@ class DashX {
                     val syncedAdInfoVersion =
                         sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_AD_INFO_VERSION)
                     if (syncedAdInfoVersion == BuildConfig.VERSION_NAME) return@launch
+                    // Only for the account the token was subscribed for: sent for another, the
+                    // backfill would subscribe an account that never asked to be. Before the
+                    // in-flight flag, so a skipped refresh cannot hold up the next one.
+                    val current = account.get()
+                    val subscribedFor =
+                        sharedPrefs.getStringOrNull(SHARED_PREFERENCES_KEY_SUBSCRIBED_ACCOUNT_UID) ?: return@launch
+                    if (subscribedFor.ifEmpty { null } != current.uid) return@launch
                     if (!isSubscriptionDeviceInfoRefreshInFlight.compareAndSet(false, true)) {
                         subscriptionDeviceInfoRefreshPending.set(true)
                         return@launch
                     }
                     DashXLog.d(tag, "Backfilling advertising info for existing subscription.")
-                    val current = account.get()
                     runSubscribeMutation(
                         ctx,
                         savedToken,
