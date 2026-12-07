@@ -116,7 +116,8 @@ private class FakeBackend : ChatSessionBackend {
         content: JsonObject,
         clientMessageId: String,
         onSuccess: (ChatMessage) -> Unit,
-        onError: (DashXError) -> Unit
+        onError: (DashXError) -> Unit,
+        stillValid: () -> Boolean
     ) {
         sentClientMessageIds.add(clientMessageId)
         onSuccess(sendResult(clientMessageId))

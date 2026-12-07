@@ -81,6 +81,13 @@ class EventQueue private constructor() {
     private var scope = newScope()
     private var retryJob: Job? = null
     private var prefs: SharedPreferences? = null
+    /** Set by [deferFlushUntilConfigured]; guarded by [lock]. */
+    private var flushDeferred = false
+    /**
+     * Set when the attached file could not be read and nothing has been written to it since, so
+     * it may still hold saved events: the next [configure] reads it again. Guarded by [lock].
+     */
+    private var savedEventsUnread = false
     private val json = Json { ignoreUnknownKeys = true }
 
     /**
@@ -116,15 +123,52 @@ class EventQueue private constructor() {
 
     /** Must be called once from [DashX.configure] to enable persistence. */
     fun configure(context: Context) {
-        configure(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+        val preferences = try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        } catch (t: Throwable) {
+            // Without its file the queue still sends what it holds in memory.
+            synchronized(lock) {
+                if (!scope.isActive) scope = newScope()
+                flushDeferred = false
+            }
+            throw t
+        }
+        configure(preferences)
+    }
+
+    /**
+     * Holds every flush until the next [configure]. DashX.configure() installs the replay function
+     * before its background load attaches the file: an event queued in between must not be sent
+     * ahead of the saved ones, which are older.
+     */
+    internal fun deferFlushUntilConfigured() {
+        synchronized(lock) { flushDeferred = true }
     }
 
     internal fun configure(preferences: SharedPreferences) {
         synchronized(lock) {
             // [DashX.shutdown] stops the queue and documents configure() as the way back.
             if (!scope.isActive) scope = newScope()
+            flushDeferred = false
+            // Attached to this file and read it: every change since was saved to it, so there is nothing to load.
+            if (prefs === preferences && !savedEventsUnread) return
+
+            // configure() attaches the file from a background thread, so an event can be queued
+            // before it: such events follow the saved ones rather than being replaced by them.
+            val queuedBeforeAttach =
+                if (prefs == null || savedEventsUnread) pendingEvents.toList() else emptyList()
             prefs = preferences
-            loadFromDisk()
+            // A file that cannot be read loses nothing held in memory, and is not written over here.
+            val saved = readFromDisk()
+            savedEventsUnread = saved == null
+            if (saved == null) return
+            pendingEvents.clear()
+            pendingEvents.addAll(saved)
+            pendingEvents.addAll(queuedBeforeAttach)
+            if (queuedBeforeAttach.isNotEmpty()) {
+                while (pendingEvents.size > MAX_QUEUE_SIZE) pendingEvents.removeAt(0)
+                saveToDisk()
+            }
         }
     }
 
@@ -169,6 +213,7 @@ class EventQueue private constructor() {
     /** Attempt to send all queued events, one at a time. */
     fun flush() {
         synchronized(lock) {
+            if (flushDeferred) return
             retryJob?.cancel()
             retryJob = scope.launch { flushSequentially() }
         }
@@ -194,6 +239,7 @@ class EventQueue private constructor() {
      */
     private fun ensureFlushing() {
         synchronized(lock) {
+            if (flushDeferred) return
             if (retryJob?.isActive == true) return
             retryJob = scope.launch { flushSequentially() }
         }
@@ -230,7 +276,8 @@ class EventQueue private constructor() {
                 } else {
                     fn(head.event, head.dataJson, head.accountUid, head.accountAnonymousUid, head.enqueuedAt)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 false
             }
 
@@ -255,17 +302,16 @@ class EventQueue private constructor() {
         return min(delay.toLong() + jitter, MAX_DELAY_MS)
     }
 
-    /** Caller holds [lock]. */
-    private fun loadFromDisk() {
-        val raw = prefs?.getString(PREFS_KEY_EVENTS, null) ?: return
+    /** The saved events; none when nothing is saved, null when the file cannot be read. Caller holds [lock]. */
+    private fun readFromDisk(): List<QueueRecord>? =
         try {
-            val events = json.decodeFromString<List<QueueRecord>>(raw)
-            pendingEvents.clear()
-            pendingEvents.addAll(events)
+            prefs?.getString(PREFS_KEY_EVENTS, null)
+                ?.let { json.decodeFromString<List<QueueRecord>>(it) }
+                ?: emptyList()
         } catch (e: Throwable) {
             DashXLog.e("EventQueue", "Failed to load event queue: ${e.message}")
+            null
         }
-    }
 
     /** Caller holds [lock], so writes land in the order the queue changed. */
     private fun saveToDisk() {
@@ -273,6 +319,8 @@ class EventQueue private constructor() {
         try {
             val raw = json.encodeToString(pendingEvents.toList())
             p.edit().putString(PREFS_KEY_EVENTS, raw).apply()
+            // What could not be read is written over, as an event queued after configure() always did.
+            savedEventsUnread = false
         } catch (e: Throwable) {
             DashXLog.e("EventQueue", "Failed to save event queue: ${e.message}")
         }

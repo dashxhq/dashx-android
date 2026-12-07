@@ -42,9 +42,7 @@ object DashXPush {
         remoteMessage.data.containsKey("dashx")
 
     fun onNewToken(token: String) {
-        if (DashX.isIdentified) {
-            DashX.subscribe(token)
-        }
+        DashX.onNewPushToken(token)
     }
 
     /**
@@ -78,21 +76,24 @@ object DashXPush {
         if (title == null && body == null) return true
 
         if (shouldDisplay(dashXData)) {
-            NotificationRenderer.ensureDefaultNotificationChannelIfNeeded(context, dashXData)
+            // On the FCM thread, where a throw crashes the host: the notification service rejects a
+            // notification with no valid small icon or one too large to hand over, and the
+            // delivery is still tracked below.
+            try {
+                NotificationRenderer.ensureDefaultNotificationChannelIfNeeded(context, dashXData)
 
-            val (notificationTag, notificationId) = notificationIdentity(dashXData)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(
-                    context, Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-            ) {
-                try {
+                val (notificationTag, notificationId) = notificationIdentity(dashXData)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     NotificationManagerCompat.from(context)
                         .notify(notificationTag, notificationId,
                             NotificationRenderer.createNotification(context, dashXData))
-                } catch (e: SecurityException) {
-                    DashXLog.e(TAG, "Cannot post notification: ${e.message}")
                 }
+            } catch (t: Throwable) {
+                DashXLog.e(TAG, "Cannot post notification: ${t.message ?: t::class.java.simpleName}")
             }
         }
 

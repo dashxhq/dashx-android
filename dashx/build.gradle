@@ -55,7 +55,7 @@ android {
 
 dependencies {
     implementation 'com.apollographql.apollo:apollo-runtime:4.4.1'
-    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3'
+    api 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3'
 
     // Coroutines
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
@@ -155,7 +155,9 @@ mavenPublishing {
             def deps = asNode().dependencies.dependency
             deps.each { dep ->
                 def groupId = dep.groupId.text()
-                if (groupId.startsWith('org.jetbrains.kotlin') || groupId.startsWith('org.jetbrains.kotlinx')) {
+                def exposedInApi = dep.artifactId.text() == 'kotlinx-serialization-json'
+                if (!exposedInApi &&
+                    (groupId.startsWith('org.jetbrains.kotlin') || groupId.startsWith('org.jetbrains.kotlinx'))) {
                     dep.scope*.value = 'runtime'
                 }
             }
