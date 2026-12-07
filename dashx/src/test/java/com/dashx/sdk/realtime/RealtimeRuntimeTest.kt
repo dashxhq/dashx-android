@@ -57,7 +57,7 @@ private class Harness(
         publishState = { states.add(it) },
         initialForeground = initialForeground,
         socketFactory = { request, listener ->
-            FakeWebSocket(request).also { sockets.add(it); listeners.add(listener) }
+            FakeWebSocket(request).also { listeners.add(listener); sockets.add(it) }
         },
         ackTimeoutMs = ackTimeoutMs
     )
