@@ -1,4 +1,4 @@
 [versions]
 group = "com.dashx"
-dashxAndroid = "1.8.0"
+dashxAndroid = "1.8.1"
 dashxAndroidArtifactId = "dashx-android"
