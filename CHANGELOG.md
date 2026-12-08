@@ -2,6 +2,16 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [1.8.1] — 2026-12-08
+
+### Fixed
+
+- **A DashX push without a title and a body is recorded as delivered.** `DashXPush.handleMessage`
+  returned for such a push before it tracked the `DELIVERED` status, so a push that reached the
+  device but showed nothing was missing from delivery metrics. The status is now tracked as soon as
+  the `dashx` payload is parsed, before the decision to show a notification. A payload that cannot
+  be parsed is still not tracked: it has no notification id.
+
 ## [1.8.0] — 2026-12-02
 
 ### Added

@@ -69,16 +69,15 @@ object DashXPush {
 
         DashX.dispatchNotificationReceived(dashXData)
 
-        val id = dashXData.id
-        val title = dashXData.title
-        val body = dashXData.body
+        // DELIVERED as soon as the payload is recognized: whether a notification is shown is a
+        // presentation decision, and the push reached the device either way.
+        DashX.trackMessageOrPersist(context, dashXData.id, TrackMessageStatus.DELIVERED)
 
-        if (title == null && body == null) return true
+        if (dashXData.title == null && dashXData.body == null) return true
 
         if (shouldDisplay(dashXData)) {
             // On the FCM thread, where a throw crashes the host: the notification service rejects a
-            // notification with no valid small icon or one too large to hand over, and the
-            // delivery is still tracked below.
+            // notification with no valid small icon or one too large to hand over.
             try {
                 NotificationRenderer.ensureDefaultNotificationChannelIfNeeded(context, dashXData)
 
@@ -97,9 +96,6 @@ object DashXPush {
             }
         }
 
-        // DELIVERED regardless of display: suppression is a presentation decision, delivery
-        // happened either way — and this preserves the pre-refactor tracking semantics.
-        DashX.trackMessageOrPersist(context, id, TrackMessageStatus.DELIVERED)
         return true
     }
 
