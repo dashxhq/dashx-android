@@ -28,7 +28,7 @@ object SystemContextMapper {
     internal fun toSystemContextInputWithCampaign(json: JSONObject, campaign: DashXCampaign?): SystemContextInput {
         return SystemContextInput(
             ipV4 = json.optString(SystemContextConstants.IPV4, ""),
-            ipV6 = optStringOrAbsent(json, SystemContextConstants.IPV6),
+            ipV6 = Optional.Absent,
             locale = json.optString(SystemContextConstants.LOCALE, ""),
             timeZone = json.optString(SystemContextConstants.TIME_ZONE, ""),
             userAgent = json.optString(SystemContextConstants.USER_AGENT, ""),
@@ -42,9 +42,6 @@ object SystemContextMapper {
             location = optJsonObject(json, SystemContextConstants.LOCATION)?.let { o -> Optional.Present(toLocation(o)) } ?: Optional.Absent
         )
     }
-
-    private fun optStringOrAbsent(json: JSONObject, key: String): Optional<String?> =
-        if (json.has(key)) Optional.Present(json.optString(key).takeIf { it.isNotEmpty() }) else Optional.Absent
 
     private fun optJsonObject(json: JSONObject, key: String): JSONObject? =
         if (json.has(key) && !json.isNull(key)) json.optJSONObject(key) else null
