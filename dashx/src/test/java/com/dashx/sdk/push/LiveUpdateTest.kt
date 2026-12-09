@@ -78,6 +78,14 @@ class LiveUpdateTest {
     }
 
     @Test
+    fun `an eta written as a double is read`() {
+        val update = LiveUpdateManager.parse(
+            """{"activityKey":"k","activityType":"t","event":"UPDATE","state":{"etaTimestamp":1.7963652E9}}"""
+        )
+        assertEquals(1_796_365_200L, update?.etaTimestamp)
+    }
+
+    @Test
     fun `an unreadable payload is dropped`() {
         assertNull(LiveUpdateManager.parse("""{ "activityKey": "order_1" }"""))
         assertNull(LiveUpdateManager.parse("not json"))

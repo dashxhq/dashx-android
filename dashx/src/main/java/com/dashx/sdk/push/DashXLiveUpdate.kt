@@ -9,7 +9,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.longOrNull
 
 /** One revision of a Live Update, as DashX sends it in the `dashx_live_update` data value. */
 @Serializable
@@ -48,8 +47,8 @@ data class DashXLiveUpdate(
     val body: String? get() = state.string("body")
     val shortCriticalText: String? get() = state.string("shortCriticalText")
 
-    /** `etaTimestamp`, in epoch seconds. */
-    val etaTimestamp: Long? get() = (state["etaTimestamp"] as? JsonPrimitive)?.longOrNull
+    /** `etaTimestamp`, in epoch seconds, written as an integer or, as React Native sends it, a double. */
+    val etaTimestamp: Long? get() = state.double("etaTimestamp")?.toLong()
 
     val progress: Progress? get() = (state["progress"] as? JsonObject)?.let(::Progress)
 
