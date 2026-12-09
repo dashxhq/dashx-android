@@ -176,20 +176,10 @@ internal object NotificationRenderer {
             } ?: DashXLog.e(TAG, "Image not shown for notification $id")
         }
 
-        dashXData.smallIcon?.let { smallIcon ->
-            val resourceId = context.resources.getIdentifier(smallIcon, "drawable", context.packageName)
-            if (resourceId != 0) {
-                notificationBuilder.setSmallIcon(resourceId)
-            } else {
-                DashXLog.e(TAG, "Small icon resource not found for notification $id")
-                notificationBuilder.setSmallIcon(getDefaultSmallIcon(context))
-            }
-        } ?: run {
-            notificationBuilder.setSmallIcon(getDefaultSmallIcon(context))
-        }
+        notificationBuilder.setSmallIcon(smallIconFor(context, dashXData.smallIcon))
 
         dashXData.largeIcon?.let { largeIcon ->
-            loadBitmap(context, largeIcon, LARGE_ICON_MAX_PX)?.let { notificationBuilder.setLargeIcon(it) }
+            largeIconFor(context, largeIcon)?.let { notificationBuilder.setLargeIcon(it) }
                 ?: DashXLog.e(TAG, "Large icon not shown for notification $id")
         }
 
@@ -316,6 +306,19 @@ internal object NotificationRenderer {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
+
+    /** The drawable named [name], or the app icon when there is none by that name. */
+    fun smallIconFor(context: Context, name: String?): Int {
+        if (name != null) {
+            val resourceId = context.resources.getIdentifier(name, "drawable", context.packageName)
+            if (resourceId != 0) return resourceId
+            DashXLog.e(TAG, "Small icon resource '$name' not found")
+        }
+        return getDefaultSmallIcon(context)
+    }
+
+    /** A URL or drawable name as a large icon; downloads, so never call it on the main thread. */
+    fun largeIconFor(context: Context, source: String): Bitmap? = loadBitmap(context, source, LARGE_ICON_MAX_PX)
 
     private fun getDefaultSmallIcon(context: Context): Int {
         val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

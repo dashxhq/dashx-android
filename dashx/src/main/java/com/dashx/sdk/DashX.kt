@@ -51,6 +51,10 @@ import com.dashx.android.utils.*
 import com.dashx.android.realtime.ConnectionState
 import com.dashx.android.realtime.ConnectionStateListener
 import com.dashx.android.realtime.RealtimeRuntime
+import com.dashx.android.push.Api36LiveUpdateHelper
+import com.dashx.android.push.DashXLiveUpdateDismissPolicy
+import com.dashx.android.push.DashXLiveUpdateHandler
+import com.dashx.android.push.LiveUpdateManager
 import com.dashx.android.push.PushRuntimeState
 import com.apollographql.apollo.api.http.HttpRequest
 import com.apollographql.apollo.api.http.HttpResponse
@@ -3563,6 +3567,76 @@ class DashX {
         /** Final say on whether a DashX notification is displayed; defaults to display. */
         fun setNotificationDisplayDecider(decider: com.dashx.android.push.DashXNotificationDisplayDecider?) {
             com.dashx.android.push.DashXPush.displayDecider = decider
+        }
+
+        // ---- Live Updates ----
+
+        /**
+         * Whether Android 16 may promote this app's Live Updates to the status bar and lock screen.
+         * False before Android 16, before [configure], and once the user turns promotion off.
+         */
+        fun canPostPromotedNotifications(): Boolean {
+            val context = context ?: return false
+            return Build.VERSION.SDK_INT >= 36 && Api36LiveUpdateHelper.canPostPromotedNotifications(context)
+        }
+
+        /**
+         * Opens the system screen where the user allows Live Updates to be promoted, or this app's
+         * notification settings where there is none.
+         */
+        fun openPromotedNotificationSettings(context: Context) {
+            val newTask = if (context is android.app.Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+            fun open(action: String) = context.startActivity(
+                Intent(action).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).addFlags(newTask)
+            )
+            if (Build.VERSION.SDK_INT >= 36 &&
+                runCatching { open(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS) }.isSuccess
+            ) {
+                return
+            }
+            runCatching { open(Settings.ACTION_APP_NOTIFICATION_SETTINGS) }
+                .onFailure { DashXLog.e(tag, "Cannot open notification settings: ${it.message}") }
+        }
+
+        /** Renders the Live Updates of [activityType] with [handler] instead of the SDK's notification. */
+        fun registerLiveUpdateHandler(activityType: String, handler: DashXLiveUpdateHandler) {
+            LiveUpdateManager.registerHandler(activityType, handler)
+        }
+
+        fun unregisterLiveUpdateHandler(activityType: String) {
+            LiveUpdateManager.unregisterHandler(activityType)
+        }
+
+        /**
+         * Shows a Live Update the app starts itself, and records it in DashX for the identified user
+         * so the server can update and end it on this device. Runs for 8 hours unless ended.
+         */
+        @JvmOverloads
+        fun startLiveUpdate(
+            activityKey: String,
+            activityType: String,
+            state: JsonObject,
+            attributes: JsonObject? = null
+        ) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before startLiveUpdate()")
+            LiveUpdateManager.start(context, activityKey, activityType, state, attributes)
+        }
+
+        /** Shows a new [state] for a Live Update on this device only; DashX is not told. */
+        fun updateLiveUpdate(activityKey: String, state: JsonObject) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before updateLiveUpdate()")
+            LiveUpdateManager.update(context, activityKey, state)
+        }
+
+        /** Ends a Live Update on this device only, showing [state] when given; DashX is not told. */
+        @JvmOverloads
+        fun endLiveUpdate(
+            activityKey: String,
+            state: JsonObject? = null,
+            dismissPolicy: DashXLiveUpdateDismissPolicy = DashXLiveUpdateDismissPolicy.DEFAULT
+        ) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before endLiveUpdate()")
+            LiveUpdateManager.end(context, activityKey, state, dismissPolicy)
         }
 
         /** Manually flush the offline event queue. */

@@ -37,11 +37,13 @@ internal object PendingNotificationTracker {
         val event: String? = null,
         val data: Map<String, String>? = null,
         /** The campaign when the event happened, sent on replay. */
-        val campaign: DashXCampaign? = null
+        val campaign: DashXCampaign? = null,
+        val activityKey: String? = null
     ) {
         companion object {
             const val KIND_MESSAGE = "message"
             const val KIND_EVENT = "event"
+            const val KIND_LIVE_UPDATE_DISMISSAL = "live_update_dismissal"
         }
     }
 
@@ -70,12 +72,18 @@ internal object PendingNotificationTracker {
     /** The last argument is the account the event belongs to, or null for the one current at replay. */
     internal var eventReplay: (String, HashMap<String, String>, DashXCampaign?, Pair<String?, String?>?) -> Unit =
         defaultEventReplay
+    private val defaultLiveUpdateDismissalReplay: (String, String?) -> Unit = { activityKey, accountUid ->
+        DashX.applicationContext()?.let { LiveUpdateReporting.reportDismissed(it, activityKey, accountUid) }
+    }
+    /** The activity key, then the account uid the dismissal belongs to. */
+    internal var liveUpdateDismissalReplay: (String, String?) -> Unit = defaultLiveUpdateDismissalReplay
 
     internal fun resetSeamsForTesting() {
         isConfiguredProvider = { DashX.isConfigured() && DashX.isStorageReady() }
         replayIdentityProvider = { DashX.startupReplayIdentity() }
         messageReplay = { id, status, timestamp -> DashX.trackMessage(id, status, timestamp) }
         eventReplay = defaultEventReplay
+        liveUpdateDismissalReplay = defaultLiveUpdateDismissalReplay
     }
 
     // --- Public API (production, Context-backed) ---
@@ -85,6 +93,9 @@ internal object PendingNotificationTracker {
 
     fun enqueueEvent(context: Context, event: String, data: HashMap<String, String>, campaign: DashXCampaign? = null) =
         enqueueEvent(SharedPrefsStore(context), event, data, campaign)
+
+    fun enqueueLiveUpdateDismissal(context: Context, activityKey: String) =
+        enqueueLiveUpdateDismissal(SharedPrefsStore(context), activityKey)
 
     /**
      * [replayIdentity] is the account the entries belong to when that is not the current one:
@@ -124,6 +135,13 @@ internal object PendingNotificationTracker {
                 data = data,
                 campaign = campaign
             )
+        )
+    }
+
+    internal fun enqueueLiveUpdateDismissal(store: PendingStore, activityKey: String) {
+        append(
+            store,
+            Entry(kind = Entry.KIND_LIVE_UPDATE_DISMISSAL, timestamp = nowIso(), activityKey = activityKey)
         )
     }
 
@@ -170,6 +188,10 @@ internal object PendingNotificationTracker {
                 Entry.KIND_EVENT -> {
                     val event = entry.event ?: return
                     eventReplay(event, HashMap(entry.data ?: emptyMap()), entry.campaign, replayIdentity)
+                }
+                Entry.KIND_LIVE_UPDATE_DISMISSAL -> {
+                    val activityKey = entry.activityKey ?: return
+                    liveUpdateDismissalReplay(activityKey, replayIdentity?.first ?: DashX.account.get().uid)
                 }
             }
         } catch (e: Throwable) {

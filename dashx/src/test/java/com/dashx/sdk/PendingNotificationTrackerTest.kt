@@ -66,6 +66,24 @@ class PendingNotificationTrackerTest {
     }
 
     @Test
+    fun `a Live Update dismissal made before configure is reported for the account it belongs to`() {
+        val store = InMemoryStore()
+        val replayed = CopyOnWriteArrayList<Pair<String, String?>>()
+        PendingNotificationTracker.liveUpdateDismissalReplay = { key, uid -> replayed.add(key to uid) }
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val serializer = kotlinx.serialization.builtins.ListSerializer(PendingNotificationTracker.Entry.serializer())
+
+        PendingNotificationTracker.enqueueLiveUpdateDismissal(store, "order_1")
+        store.write(json.decodeFromString(serializer, json.encodeToString(serializer, store.read())))
+        assertTrue(replayed.isEmpty())
+        configured = true
+        PendingNotificationTracker.flush(store, replayIdentity = "user_42" to "anon-1")
+
+        assertEquals(listOf("order_1" to "user_42"), replayed.toList())
+        assertEquals(0, store.size())
+    }
+
+    @Test
     fun `entry persisted while unconfigured stays pending`() {
         val store = InMemoryStore()
 

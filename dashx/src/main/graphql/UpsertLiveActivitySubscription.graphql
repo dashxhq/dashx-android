@@ -1,0 +1,5 @@
+mutation UpsertLiveActivitySubscription($input: UpsertLiveActivitySubscriptionInput!) {
+    upsertLiveActivitySubscription(input: $input) {
+        success
+    }
+}
