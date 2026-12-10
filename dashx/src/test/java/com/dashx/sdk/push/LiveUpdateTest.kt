@@ -19,7 +19,9 @@ class LiveUpdateTest {
         timestamp: Long,
         key: String = "order_1",
         expiresAt: Long? = now + 3600,
+        run: String? = null,
     ) = DashXLiveUpdate(
+        liveActivityId = run,
         activityKey = key,
         activityType = "DashXDefaultActivityAttributes",
         event = event,
@@ -34,6 +36,7 @@ class LiveUpdateTest {
         val parsed = LiveUpdateManager.parse(
             """
             {
+              "liveActivityId": "5d0c1f4e-7f63-4f8f-9a55-6c1a2b3c4d5e",
               "activityKey": "order_1",
               "activityType": "DashXDefaultActivityAttributes",
               "event": "END",
@@ -62,6 +65,7 @@ class LiveUpdateTest {
 
         assertNotNull(parsed)
         parsed!!
+        assertEquals("5d0c1f4e-7f63-4f8f-9a55-6c1a2b3c4d5e", parsed.liveActivityId)
         assertEquals(DashXLiveUpdate.Event.END, parsed.event)
         assertEquals(3, parsed.sequence)
         assertEquals("Delivered", parsed.title)
@@ -116,13 +120,78 @@ class LiveUpdateTest {
     fun `a dismissed run stays gone until the key starts again`() {
         val store = LiveUpdateStore(InMemorySharedPreferences())
         store.admit(update(DashXLiveUpdate.Event.START, 1, now), now)
-        store.markDismissed("order_1", now)
+        store.markDismissed("order_1", null, now)
 
         assertFalse(store.admit(update(sequence = 2, timestamp = now + 1), now))
         assertFalse(store.admit(update(DashXLiveUpdate.Event.END, 3, now + 2), now))
         assertFalse("still older than the dropped end", store.admit(update(DashXLiveUpdate.Event.START, 1, now + 1), now))
         assertTrue(store.admit(update(DashXLiveUpdate.Event.START, 1, now + 60), now))
         assertTrue(store.admit(update(sequence = 2, timestamp = now + 61), now))
+    }
+
+    @Test
+    fun `a dismissal ends only its own run, even when FCM delivers a new run's update alone`() {
+        val store = LiveUpdateStore(InMemorySharedPreferences())
+        store.admit(update(DashXLiveUpdate.Event.START, 1, now, run = "run-1"), now)
+        store.markDismissed("order_1", "run-1", now)
+
+        assertFalse(store.admit(update(sequence = 2, timestamp = now + 1, run = "run-1"), now))
+        assertTrue(
+            "FCM collapsed the new run's start into this update",
+            store.admit(update(sequence = 2, timestamp = now + 60, run = "run-2"), now)
+        )
+    }
+
+    @Test
+    fun `a swipe of an earlier run's card leaves the run shown now`() {
+        val store = LiveUpdateStore(InMemorySharedPreferences())
+        store.admit(update(DashXLiveUpdate.Event.START, 1, now, run = "run-2"), now)
+
+        store.markDismissed("order_1", "run-1", now)
+
+        assertTrue(store.admit(update(sequence = 2, timestamp = now + 1, run = "run-2"), now))
+    }
+
+    @Test
+    fun `a card the app started takes the run DashX recorded for it`() {
+        val store = LiveUpdateStore(InMemorySharedPreferences())
+        store.recordLocal(update(DashXLiveUpdate.Event.START, 0, now), now)
+
+        store.attachRun("order_1", now + 1, "run-elsewhere")
+        assertNull("another revision is shown now", store.shown("order_1")?.liveActivityId)
+        store.attachRun("order_1", now, "run-1")
+        store.recordLocal(store.shown("order_1")!!.copy(event = DashXLiveUpdate.Event.UPDATE), now)
+        store.markDismissed("order_1", "run-1", now)
+
+        assertEquals("run-1", store.shown("order_1")?.liveActivityId)
+        assertFalse(store.admit(update(sequence = 2, timestamp = now + 1, run = "run-1"), now))
+    }
+
+    @Test
+    fun `a swipe before DashX records a card the app started is left for the join to report`() {
+        val store = LiveUpdateStore(InMemorySharedPreferences())
+        store.recordLocal(update(DashXLiveUpdate.Event.START, 0, now), now)
+        assertTrue(store.awaitingJoin("order_1"))
+        store.markDismissed("order_1", null, now)
+
+        assertTrue("the join reports the swipe with the run it names", store.attachRun("order_1", now, "run-1"))
+        assertFalse(store.awaitingJoin("order_1"))
+        assertFalse("reported once", store.attachRun("order_1", now, "run-1"))
+    }
+
+    @Test
+    fun `signing out hides every card until its key starts again`() {
+        val store = LiveUpdateStore(InMemorySharedPreferences())
+        store.admit(update(DashXLiveUpdate.Event.START, 1, now, run = "run-1"), now)
+        store.recordLocal(update(DashXLiveUpdate.Event.START, 0, now, key = "local"), now)
+
+        assertEquals(setOf("order_1", "local"), store.dismissAll(now).toSet())
+
+        assertTrue(store.isDismissed("local"))
+        assertFalse(
+            "a revision still on its way",
+            store.admit(update(sequence = 2, timestamp = now + 1, run = "run-1"), now)
+        )
     }
 
     @Test
@@ -137,7 +206,7 @@ class LiveUpdateTest {
     fun `a revision the app shows itself never blocks one DashX sends`() {
         val store = LiveUpdateStore(InMemorySharedPreferences())
         store.admit(update(DashXLiveUpdate.Event.START, 1, now), now)
-        store.markDismissed("order_1", now)
+        store.markDismissed("order_1", null, now)
 
         store.recordLocal(update(DashXLiveUpdate.Event.START, 0, now + 500), now)
 

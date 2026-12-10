@@ -66,21 +66,41 @@ class PendingNotificationTrackerTest {
     }
 
     @Test
-    fun `a Live Update dismissal made before configure is reported for the account it belongs to`() {
+    fun `a Live Update dismissal made before configure is reported for its run and account`() {
         val store = InMemoryStore()
-        val replayed = CopyOnWriteArrayList<Pair<String, String?>>()
-        PendingNotificationTracker.liveUpdateDismissalReplay = { key, uid -> replayed.add(key to uid) }
+        val replayed = CopyOnWriteArrayList<Triple<String, String?, String?>>()
+        PendingNotificationTracker.liveUpdateDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val serializer = kotlinx.serialization.builtins.ListSerializer(PendingNotificationTracker.Entry.serializer())
 
-        PendingNotificationTracker.enqueueLiveUpdateDismissal(store, "order_1")
+        PendingNotificationTracker.enqueueLiveUpdateDismissal(store, "order_1", "run-1")
         store.write(json.decodeFromString(serializer, json.encodeToString(serializer, store.read())))
         assertTrue(replayed.isEmpty())
         configured = true
         PendingNotificationTracker.flush(store, replayIdentity = "user_42" to "anon-1")
 
-        assertEquals(listOf("order_1" to "user_42"), replayed.toList())
+        assertEquals(listOf(Triple("order_1", "run-1", "user_42")), replayed.toList())
         assertEquals(0, store.size())
+    }
+
+    @Test
+    fun `a dismissal that failed to send waits for the next configure with its run and account`() {
+        val store = InMemoryStore()
+        val replayed = CopyOnWriteArrayList<Triple<String, String?, String?>>()
+        PendingNotificationTracker.liveUpdateDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
+        configured = true
+
+        PendingNotificationTracker.enqueueLiveUpdateDismissal(
+            store, "order_1", "run-1", replayNow = false, accountUid = "user_42"
+        )
+        assertTrue("replaying it now would fail the same way", replayed.isEmpty())
+        PendingNotificationTracker.flush(store, replayIdentity = "user_7" to "anon-2")
+
+        assertEquals(
+            "another user signed in meanwhile must not be taken for the one who dismissed it",
+            listOf(Triple("order_1", "run-1", "user_42")),
+            replayed.toList()
+        )
     }
 
     @Test

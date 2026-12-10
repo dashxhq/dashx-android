@@ -30,6 +30,8 @@ data class DashXLiveUpdate(
     /** Epoch seconds the ended notification is removed at, for an end that set one. */
     val dismissAt: Long? = null,
     val dismissPolicy: DashXLiveUpdateDismissPolicy? = null,
+    /** The run this revision belongs to; absent for an activity the app started itself. */
+    val liveActivityId: String? = null,
 ) {
     @Serializable
     enum class Event { START, UPDATE, END }

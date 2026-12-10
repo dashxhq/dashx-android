@@ -68,8 +68,12 @@ internal object LiveUpdateManager {
             state = state,
             attributes = attributes ?: JsonObject(emptyMap()),
         )
-        showLocal(context, update)
-        LiveUpdateReporting.join(context, update)
+        val appContext = context.applicationContext
+        // Recorded before the join starts, so its answer finds the card to name its run.
+        scope.launch {
+            showNow(appContext, update)
+            LiveUpdateReporting.join(appContext, update)
+        }
     }
 
     fun update(context: Context, activityKey: String, state: JsonObject) {
@@ -95,27 +99,51 @@ internal object LiveUpdateManager {
         }
     }
 
-    /** The user swiped a running activity away: DashX stops sending it to this device. */
-    fun onDismissed(context: Context, activityKey: String) {
-        LiveUpdateStore.get(context).markDismissed(activityKey, clock())
-        LiveUpdateReporting.reportDismissedOrPersist(context, activityKey)
+    /**
+     * The user swiped a running activity away: DashX stops sending that run to this device. The
+     * card names its run, or for one the app started, its revision, whose run DashX may have
+     * named since; a card no longer recorded whose run is unknown is not reported, as DashX would
+     * take it for the key's latest run.
+     */
+    fun onDismissed(context: Context, activityKey: String, liveActivityId: String?, cardTimestamp: Long?) {
+        val store = LiveUpdateStore.get(context)
+        val shown = store.shown(activityKey)
+        val stillShown = cardTimestamp == null || shown?.timestamp == cardTimestamp
+        val run = liveActivityId ?: shown?.liveActivityId?.takeIf { stillShown }
+        if (run == null && !stillShown) {
+            DashXLog.d(TAG, "The run of the dismissed Live Update $activityKey is unknown; not reported")
+            return
+        }
+        store.markDismissed(activityKey, run, clock())
+        // A card the app started is recorded by its join, which reports the swipe once it returns.
+        if (run == null && store.awaitingJoin(activityKey)) return
+        LiveUpdateReporting.reportDismissedOrPersist(context, activityKey, run)
+    }
+
+    /** The user signed out: the cards shown for them leave the device, unreported. */
+    fun endAll(context: Context) {
+        val appContext = context.applicationContext
+        scope.launch {
+            // The preferences are unavailable before the first unlock in a direct-boot-aware host.
+            runCatching {
+                LiveUpdateStore.get(appContext).dismissAll(clock()).forEach { LiveUpdateRenderer.cancel(appContext, it) }
+            }.onFailure { DashXLog.e(TAG, "Failed to remove Live Updates on sign-out: ${it.message}") }
+        }
     }
 
     private fun reviseLocal(context: Context, activityKey: String, revise: (DashXLiveUpdate) -> DashXLiveUpdate) {
         val appContext = context.applicationContext
         scope.launch {
-            val shown = LiveUpdateStore.get(appContext).shown(activityKey)
+            val store = LiveUpdateStore.get(appContext)
+            val shown = store.shown(activityKey)
             if (shown == null) {
                 DashXLog.e(TAG, "No Live Update $activityKey is shown on this device")
                 return@launch
             }
+            // A card the user swiped away stays gone; only a new start shows the key again.
+            if (store.isDismissed(activityKey)) return@launch
             showNow(appContext, revise(shown))
         }
-    }
-
-    private fun showLocal(context: Context, update: DashXLiveUpdate) {
-        val appContext = context.applicationContext
-        scope.launch { showNow(appContext, update) }
     }
 
     private fun showNow(appContext: Context, update: DashXLiveUpdate) {

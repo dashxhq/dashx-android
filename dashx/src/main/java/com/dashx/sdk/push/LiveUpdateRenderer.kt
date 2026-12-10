@@ -134,10 +134,11 @@ internal object LiveUpdateRenderer {
         try {
             ensureChannels(context)
             val notification = if (handler != null) {
-                handler.buildNotification(context, update) ?: run {
+                val built = handler.buildNotification(context, update) ?: run {
                     manager.cancel(tag, tag.hashCode())
                     return
                 }
+                withSdkHandling(context, update, presentation, built)
             } else {
                 build(context, update, presentation)
             }
@@ -145,6 +146,26 @@ internal object LiveUpdateRenderer {
         } catch (t: Throwable) {
             DashXLog.e(TAG, "Cannot post Live Update ${update.activityKey}: ${t.message ?: t::class.java.simpleName}")
         }
+    }
+
+    /**
+     * A handler's card is removed when the SDK's own would be, at expiry or as an end's dismissal
+     * asks, and a swipe of it is reported like one of the SDK's own unless the app handles it.
+     */
+    private fun withSdkHandling(
+        context: Context,
+        update: DashXLiveUpdate,
+        presentation: LiveUpdatePresentation,
+        notification: Notification,
+    ): Notification {
+        val reportsDismissal = presentation.reportsDismissal && notification.deleteIntent == null
+        if (presentation.timeoutMs == null && !reportsDismissal) return notification
+        return Notification.Builder.recoverBuilder(context, notification)
+            .apply {
+                presentation.timeoutMs?.let(::setTimeoutAfter)
+                if (reportsDismissal) setDeleteIntent(dismissIntent(context, update))
+            }
+            .build()
     }
 
     fun cancel(context: Context, activityKey: String) {
@@ -172,7 +193,7 @@ internal object LiveUpdateRenderer {
     private fun build(context: Context, update: DashXLiveUpdate, presentation: LiveUpdatePresentation): Notification {
         val title = presentation.title ?: appLabel(context)
         val contentIntent = contentIntent(context, update, title, presentation.text)
-        val deleteIntent = if (presentation.reportsDismissal) dismissIntent(context, update.activityKey) else null
+        val deleteIntent = if (presentation.reportsDismissal) dismissIntent(context, update) else null
         val smallIcon = NotificationRenderer.smallIconFor(context, update.android?.smallIcon)
         val accentColor = parseColor(update.android?.accentColor ?: presentation.progress?.color)
         val largeIcon = update.android?.largeIcon?.let { NotificationRenderer.largeIconFor(context, it) }
@@ -233,13 +254,20 @@ internal object LiveUpdateRenderer {
         return PendingIntent.getActivities(context, requestCode, arrayOf(launchIntent, receiverIntent), flags)
     }
 
-    private fun dismissIntent(context: Context, activityKey: String): PendingIntent =
+    /**
+     * Names the card swiped: by the time the receiver runs, a newer revision may have replaced it.
+     * Each run, or card the app started, gets its own intent, as a replacement's would otherwise
+     * overwrite the extras of the one the user is swiping.
+     */
+    private fun dismissIntent(context: Context, update: DashXLiveUpdate): PendingIntent =
         PendingIntent.getBroadcast(
             context,
-            trayTag(activityKey).hashCode(),
+            "${trayTag(update.activityKey)}:${update.liveActivityId ?: "local:${update.timestamp}"}".hashCode(),
             Intent(context, NotificationDismissedReceiver::class.java)
                 .setAction(NotificationDismissedReceiver.ACTION_DISMISS_LIVE_UPDATE)
-                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_ACTIVITY_KEY, activityKey),
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_ACTIVITY_KEY, update.activityKey)
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_ACTIVITY_ID, update.liveActivityId)
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_TIMESTAMP, update.timestamp),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 

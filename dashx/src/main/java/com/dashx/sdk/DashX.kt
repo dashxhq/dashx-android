@@ -873,6 +873,14 @@ class DashX {
                     // subscribed. A lease opened from here on already sees the changed identity.
                     if (storedUserLeft(session, startSnapshot, current, storedUid)) {
                         pendingTerminations = com.dashx.android.chat.ChatCoordinator.detachUnresolvedLeases()
+                        // A sign-out during the load skipped the teardown, which could not yet tell
+                        // whether a user was signed in: their Live Updates are still in the tray.
+                        // Only reset() moves the anonymous uid, and it removed them itself; sweeping
+                        // again could take a card the next user has started since.
+                        if (current.anonymousUidRevision == startSnapshot.anonymousUidRevision) {
+                            pendingTerminations = pendingTerminations +
+                                { applicationContext()?.let { LiveUpdateManager.endAll(it) } }
+                        }
                     }
 
                     val updated = current.copy(
@@ -1676,13 +1684,22 @@ class DashX {
          * Called under [identityLock], so it only changes state; what it returns tells the hosts and
          * waiters, and is run after the lock is released and the new account is published.
          */
-        private fun endIdentitySessionState(): List<() -> Unit> {
+        /** [signingOut] for an explicit reset, whose user a stored identity still loading may hide. */
+        private fun endIdentitySessionState(signingOut: Boolean = false): List<() -> Unit> {
+            val outgoing = account.get()
             val unbound = unbindProviderState()
             chatSessionJob.cancel()
             chatSessionJob = SupervisorJob()
             val terminations = com.dashx.android.chat.ChatCoordinator.detachAllSessions()
             pushRuntime.clearVisible()
-            return listOf(unbound) + terminations
+            // The next person to use the device must not see the outgoing user's Live Updates; an
+            // anonymous user's stay theirs once they sign in.
+            val endLiveUpdates: () -> Unit = if (signingOut || outgoing.uid != null || outgoing.identityToken != null) {
+                { applicationContext()?.let { LiveUpdateManager.endAll(it) } }
+            } else {
+                {}
+            }
+            return listOf(unbound, endLiveUpdates) + terminations
         }
 
         /** Drops the provider and its load in flight; what it returns tells the load's waiters. */
@@ -1898,7 +1915,7 @@ class DashX {
 
             val pendingTerminations: List<() -> Unit>
             synchronized(identityLock) {
-                pendingTerminations = endIdentitySessionState()
+                pendingTerminations = endIdentitySessionState(signingOut = true)
                 val current = account.get()
                 val updated = current.copy(
                     uid = null,

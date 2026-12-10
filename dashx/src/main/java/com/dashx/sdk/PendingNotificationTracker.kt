@@ -38,7 +38,11 @@ internal object PendingNotificationTracker {
         val data: Map<String, String>? = null,
         /** The campaign when the event happened, sent on replay. */
         val campaign: DashXCampaign? = null,
-        val activityKey: String? = null
+        val activityKey: String? = null,
+        /** The run whose Live Update was dismissed, when DashX sent it. */
+        val liveActivityId: String? = null,
+        /** The account that dismissed it, when known; replayed as that account, not the current one. */
+        val accountUid: String? = null
     ) {
         companion object {
             const val KIND_MESSAGE = "message"
@@ -72,11 +76,14 @@ internal object PendingNotificationTracker {
     /** The last argument is the account the event belongs to, or null for the one current at replay. */
     internal var eventReplay: (String, HashMap<String, String>, DashXCampaign?, Pair<String?, String?>?) -> Unit =
         defaultEventReplay
-    private val defaultLiveUpdateDismissalReplay: (String, String?) -> Unit = { activityKey, accountUid ->
-        DashX.applicationContext()?.let { LiveUpdateReporting.reportDismissed(it, activityKey, accountUid) }
-    }
-    /** The activity key, then the account uid the dismissal belongs to. */
-    internal var liveUpdateDismissalReplay: (String, String?) -> Unit = defaultLiveUpdateDismissalReplay
+    private val defaultLiveUpdateDismissalReplay: (String, String?, String?) -> Unit =
+        { activityKey, liveActivityId, accountUid ->
+            DashX.applicationContext()?.let {
+                LiveUpdateReporting.reportDismissed(it, activityKey, liveActivityId, accountUid)
+            }
+        }
+    /** The activity key, the run dismissed, then the account uid the dismissal belongs to. */
+    internal var liveUpdateDismissalReplay: (String, String?, String?) -> Unit = defaultLiveUpdateDismissalReplay
 
     internal fun resetSeamsForTesting() {
         isConfiguredProvider = { DashX.isConfigured() && DashX.isStorageReady() }
@@ -94,8 +101,14 @@ internal object PendingNotificationTracker {
     fun enqueueEvent(context: Context, event: String, data: HashMap<String, String>, campaign: DashXCampaign? = null) =
         enqueueEvent(SharedPrefsStore(context), event, data, campaign)
 
-    fun enqueueLiveUpdateDismissal(context: Context, activityKey: String) =
-        enqueueLiveUpdateDismissal(SharedPrefsStore(context), activityKey)
+    /** [replayNow] false keeps it for the next configure(), as for one that just failed to send. */
+    fun enqueueLiveUpdateDismissal(
+        context: Context,
+        activityKey: String,
+        liveActivityId: String?,
+        replayNow: Boolean = true,
+        accountUid: String? = null
+    ) = enqueueLiveUpdateDismissal(SharedPrefsStore(context), activityKey, liveActivityId, replayNow, accountUid)
 
     /**
      * [replayIdentity] is the account the entries belong to when that is not the current one:
@@ -138,10 +151,23 @@ internal object PendingNotificationTracker {
         )
     }
 
-    internal fun enqueueLiveUpdateDismissal(store: PendingStore, activityKey: String) {
+    internal fun enqueueLiveUpdateDismissal(
+        store: PendingStore,
+        activityKey: String,
+        liveActivityId: String?,
+        replayNow: Boolean = true,
+        accountUid: String? = null
+    ) {
         append(
             store,
-            Entry(kind = Entry.KIND_LIVE_UPDATE_DISMISSAL, timestamp = nowIso(), activityKey = activityKey)
+            Entry(
+                kind = Entry.KIND_LIVE_UPDATE_DISMISSAL,
+                timestamp = nowIso(),
+                activityKey = activityKey,
+                liveActivityId = liveActivityId,
+                accountUid = accountUid
+            ),
+            replayNow
         )
     }
 
@@ -160,7 +186,7 @@ internal object PendingNotificationTracker {
         }
     }
 
-    private fun append(store: PendingStore, entry: Entry) {
+    private fun append(store: PendingStore, entry: Entry, replayNow: Boolean = true) {
         synchronized(lock) {
             val current = store.read().toMutableList()
             current.add(entry)
@@ -173,7 +199,7 @@ internal object PendingNotificationTracker {
         // Close the configure/flush handoff race: if configure()'s flush ran before this entry was
         // persisted (saw an empty store), it would sit pending until the next configure(). Re-check
         // and self-flush; [flush] clears under [lock], so a double-take is a harmless no-op.
-        if (isConfiguredProvider()) {
+        if (replayNow && isConfiguredProvider()) {
             flush(store, replayIdentityProvider())
         }
     }
@@ -191,7 +217,11 @@ internal object PendingNotificationTracker {
                 }
                 Entry.KIND_LIVE_UPDATE_DISMISSAL -> {
                     val activityKey = entry.activityKey ?: return
-                    liveUpdateDismissalReplay(activityKey, replayIdentity?.first ?: DashX.account.get().uid)
+                    liveUpdateDismissalReplay(
+                        activityKey,
+                        entry.liveActivityId,
+                        entry.accountUid ?: replayIdentity?.first ?: DashX.account.get().uid
+                    )
                 }
             }
         } catch (e: Throwable) {

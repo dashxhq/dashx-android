@@ -19,6 +19,8 @@ class NotificationDismissedReceiver : BroadcastReceiver() {
         const val EXTRA_DASHX_PAYLOAD_JSON = "com.dashx.android.EXTRA_DASHX_PAYLOAD_JSON"
         internal const val ACTION_DISMISS_LIVE_UPDATE = "com.dashx.android.ACTION_DISMISS_LIVE_UPDATE"
         internal const val EXTRA_LIVE_UPDATE_ACTIVITY_KEY = "com.dashx.android.EXTRA_LIVE_UPDATE_ACTIVITY_KEY"
+        internal const val EXTRA_LIVE_UPDATE_ACTIVITY_ID = "com.dashx.android.EXTRA_LIVE_UPDATE_ACTIVITY_ID"
+        internal const val EXTRA_LIVE_UPDATE_TIMESTAMP = "com.dashx.android.EXTRA_LIVE_UPDATE_TIMESTAMP"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -26,7 +28,9 @@ class NotificationDismissedReceiver : BroadcastReceiver() {
             intent.getStringExtra(EXTRA_LIVE_UPDATE_ACTIVITY_KEY)?.let { activityKey ->
                 // A receiver's throw kills the process: the preferences are unavailable before the
                 // first unlock in a direct-boot-aware host.
-                runCatching { LiveUpdateManager.onDismissed(context, activityKey) }
+                val liveActivityId = intent.getStringExtra(EXTRA_LIVE_UPDATE_ACTIVITY_ID)
+                val timestamp = intent.getLongExtra(EXTRA_LIVE_UPDATE_TIMESTAMP, -1).takeIf { it >= 0 }
+                runCatching { LiveUpdateManager.onDismissed(context, activityKey, liveActivityId, timestamp) }
                     .onFailure { DashXLog.e(tag, "Failed to record a Live Update dismissal: ${it.message}") }
             }
             return

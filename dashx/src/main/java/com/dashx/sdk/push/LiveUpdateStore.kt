@@ -22,6 +22,10 @@ internal class LiveUpdateStore(private val preferences: SharedPreferences) {
         /** The revision last shown, which a local update or end renders from. */
         val shown: DashXLiveUpdate? = null,
         val savedAt: Long,
+        /** The run of the revision recorded; null for one the app started itself until DashX records it. */
+        val liveActivityId: String? = null,
+        /** A card the app started whose run DashX has not named yet. */
+        val awaitingJoin: Boolean = false,
     )
 
     private val lock = Any()
@@ -39,7 +43,11 @@ internal class LiveUpdateStore(private val preferences: SharedPreferences) {
             val newer = update.timestamp > previous.timestamp ||
                 (update.timestamp == previous.timestamp && update.sequence > previous.sequence)
             if (!newer) return false
-            if (previous.dismissed && update.event != DashXLiveUpdate.Event.START) {
+            // A dismissal ends only its own run. FCM may hand an offline phone only a new run's
+            // update, having collapsed that run's start into it.
+            val sameRun = update.liveActivityId == null || previous.liveActivityId == null ||
+                update.liveActivityId == previous.liveActivityId
+            if (previous.dismissed && sameRun && update.event != DashXLiveUpdate.Event.START) {
                 write(update.activityKey, previous.copy(timestamp = update.timestamp, sequence = update.sequence, savedAt = nowSeconds))
                 return false
             }
@@ -51,6 +59,7 @@ internal class LiveUpdateStore(private val preferences: SharedPreferences) {
                 sequence = update.sequence,
                 shown = update,
                 savedAt = nowSeconds,
+                liveActivityId = update.liveActivityId,
             )
         )
         true
@@ -66,15 +75,57 @@ internal class LiveUpdateStore(private val preferences: SharedPreferences) {
                 sequence = previous?.sequence ?: 0,
                 shown = update,
                 savedAt = nowSeconds,
+                liveActivityId = update.liveActivityId,
+                awaitingJoin = update.liveActivityId == null,
             )
         )
     }
 
-    fun markDismissed(activityKey: String, nowSeconds: Long) = synchronized(lock) {
-        read(activityKey)?.let { write(activityKey, it.copy(dismissed = true, savedAt = nowSeconds)) }
+    /** Marks the run dismissed, unless [liveActivityId] names another run than the one recorded. */
+    fun markDismissed(activityKey: String, liveActivityId: String?, nowSeconds: Long) = synchronized(lock) {
+        val entry = read(activityKey) ?: return@synchronized
+        if (liveActivityId != null && entry.liveActivityId != null && liveActivityId != entry.liveActivityId) {
+            return@synchronized
+        }
+        write(activityKey, entry.copy(dismissed = true, savedAt = nowSeconds))
+    }
+
+    fun awaitingJoin(activityKey: String): Boolean = synchronized(lock) { read(activityKey)?.awaitingJoin == true }
+
+    /**
+     * Names the run DashX recorded for a card the app started itself, if that card is still shown.
+     * Returns whether the user already dismissed it, a swipe left for the caller to report.
+     */
+    fun attachRun(activityKey: String, timestamp: Long, liveActivityId: String): Boolean = synchronized(lock) {
+        val entry = read(activityKey) ?: return@synchronized false
+        val shown = entry.shown ?: return@synchronized false
+        if (shown.timestamp != timestamp || entry.liveActivityId != null) return@synchronized false
+        write(
+            activityKey,
+            entry.copy(
+                liveActivityId = liveActivityId,
+                shown = shown.copy(liveActivityId = liveActivityId),
+                awaitingJoin = false,
+            )
+        )
+        entry.dismissed
     }
 
     fun shown(activityKey: String): DashXLiveUpdate? = synchronized(lock) { read(activityKey)?.shown }
+
+    fun isDismissed(activityKey: String): Boolean = synchronized(lock) { read(activityKey)?.dismissed == true }
+
+    /**
+     * Marks every activity recorded dismissed and returns their keys: the device left the account
+     * they were shown for, and a revision of their runs still on its way must not show them again.
+     */
+    fun dismissAll(nowSeconds: Long): List<String> = synchronized(lock) {
+        val keys = preferences.all.keys.filter { it.startsWith(KEY_PREFIX) }.map { it.removePrefix(KEY_PREFIX) }
+        for (key in keys) {
+            read(key)?.let { write(key, it.copy(dismissed = true, savedAt = nowSeconds)) }
+        }
+        keys
+    }
 
     private fun read(activityKey: String): Entry? {
         val raw = preferences.getString(KEY_PREFIX + activityKey, null) ?: return null
