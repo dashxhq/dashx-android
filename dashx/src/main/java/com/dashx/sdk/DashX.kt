@@ -51,6 +51,10 @@ import com.dashx.android.utils.*
 import com.dashx.android.realtime.ConnectionState
 import com.dashx.android.realtime.ConnectionStateListener
 import com.dashx.android.realtime.RealtimeRuntime
+import com.dashx.android.push.Api36LiveNotificationHelper
+import com.dashx.android.push.DashXLiveNotificationDismissPolicy
+import com.dashx.android.push.DashXLiveNotificationHandler
+import com.dashx.android.push.LiveNotificationManager
 import com.dashx.android.push.PushRuntimeState
 import com.apollographql.apollo.api.http.HttpRequest
 import com.apollographql.apollo.api.http.HttpResponse
@@ -869,6 +873,14 @@ class DashX {
                     // subscribed. A lease opened from here on already sees the changed identity.
                     if (storedUserLeft(session, startSnapshot, current, storedUid)) {
                         pendingTerminations = com.dashx.android.chat.ChatCoordinator.detachUnresolvedLeases()
+                        // A sign-out during the load skipped the teardown, which could not yet tell
+                        // whether a user was signed in: their Live Notifications are still in the tray.
+                        // Only reset() moves the anonymous uid, and it removed them itself; sweeping
+                        // again could take a card the next user has started since.
+                        if (current.anonymousUidRevision == startSnapshot.anonymousUidRevision) {
+                            pendingTerminations = pendingTerminations +
+                                { applicationContext()?.let { LiveNotificationManager.endAll(it) } }
+                        }
                     }
 
                     val updated = current.copy(
@@ -1672,13 +1684,22 @@ class DashX {
          * Called under [identityLock], so it only changes state; what it returns tells the hosts and
          * waiters, and is run after the lock is released and the new account is published.
          */
-        private fun endIdentitySessionState(): List<() -> Unit> {
+        /** [signingOut] for an explicit reset, whose user a stored identity still loading may hide. */
+        private fun endIdentitySessionState(signingOut: Boolean = false): List<() -> Unit> {
+            val outgoing = account.get()
             val unbound = unbindProviderState()
             chatSessionJob.cancel()
             chatSessionJob = SupervisorJob()
             val terminations = com.dashx.android.chat.ChatCoordinator.detachAllSessions()
             pushRuntime.clearVisible()
-            return listOf(unbound) + terminations
+            // The next person to use the device must not see the outgoing user's Live Notifications; an
+            // anonymous user's stay theirs once they sign in.
+            val endLiveNotifications: () -> Unit = if (signingOut || outgoing.uid != null || outgoing.identityToken != null) {
+                { applicationContext()?.let { LiveNotificationManager.endAll(it) } }
+            } else {
+                {}
+            }
+            return listOf(unbound, endLiveNotifications) + terminations
         }
 
         /** Drops the provider and its load in flight; what it returns tells the load's waiters. */
@@ -1894,7 +1915,7 @@ class DashX {
 
             val pendingTerminations: List<() -> Unit>
             synchronized(identityLock) {
-                pendingTerminations = endIdentitySessionState()
+                pendingTerminations = endIdentitySessionState(signingOut = true)
                 val current = account.get()
                 val updated = current.copy(
                     uid = null,
@@ -3563,6 +3584,76 @@ class DashX {
         /** Final say on whether a DashX notification is displayed; defaults to display. */
         fun setNotificationDisplayDecider(decider: com.dashx.android.push.DashXNotificationDisplayDecider?) {
             com.dashx.android.push.DashXPush.displayDecider = decider
+        }
+
+        // ---- Live Notifications ----
+
+        /**
+         * Whether Android 16 may promote this app's Live Notifications to the status bar and lock screen.
+         * False before Android 16, before [configure], and once the user turns promotion off.
+         */
+        fun canPostPromotedNotifications(): Boolean {
+            val context = context ?: return false
+            return Build.VERSION.SDK_INT >= 36 && Api36LiveNotificationHelper.canPostPromotedNotifications(context)
+        }
+
+        /**
+         * Opens the system screen where the user allows Live Notifications to be promoted, or this app's
+         * notification settings where there is none.
+         */
+        fun openPromotedNotificationSettings(context: Context) {
+            val newTask = if (context is android.app.Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+            fun open(action: String) = context.startActivity(
+                Intent(action).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).addFlags(newTask)
+            )
+            if (Build.VERSION.SDK_INT >= 36 &&
+                runCatching { open(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS) }.isSuccess
+            ) {
+                return
+            }
+            runCatching { open(Settings.ACTION_APP_NOTIFICATION_SETTINGS) }
+                .onFailure { DashXLog.e(tag, "Cannot open notification settings: ${it.message}") }
+        }
+
+        /** Renders the Live Notifications of [notificationType] with [handler] instead of the SDK's notification. */
+        fun registerLiveNotificationHandler(notificationType: String, handler: DashXLiveNotificationHandler) {
+            LiveNotificationManager.registerHandler(notificationType, handler)
+        }
+
+        fun unregisterLiveNotificationHandler(notificationType: String) {
+            LiveNotificationManager.unregisterHandler(notificationType)
+        }
+
+        /**
+         * Shows a Live Notification the app starts itself, and records it in DashX for the identified user
+         * so the server can update and end it on this device. Runs for 8 hours unless ended.
+         */
+        @JvmOverloads
+        fun startLiveNotification(
+            notificationKey: String,
+            notificationType: String,
+            state: JsonObject,
+            attributes: JsonObject? = null
+        ) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before startLiveNotification()")
+            LiveNotificationManager.start(context, notificationKey, notificationType, state, attributes)
+        }
+
+        /** Shows a new [state] for a Live Notification on this device only; DashX is not told. */
+        fun updateLiveNotification(notificationKey: String, state: JsonObject) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before updateLiveNotification()")
+            LiveNotificationManager.update(context, notificationKey, state)
+        }
+
+        /** Ends a Live Notification on this device only, showing [state] when given; DashX is not told. */
+        @JvmOverloads
+        fun endLiveNotification(
+            notificationKey: String,
+            state: JsonObject? = null,
+            dismissPolicy: DashXLiveNotificationDismissPolicy = DashXLiveNotificationDismissPolicy.DEFAULT
+        ) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before endLiveNotification()")
+            LiveNotificationManager.end(context, notificationKey, state, dismissPolicy)
         }
 
         /** Manually flush the offline event queue. */
