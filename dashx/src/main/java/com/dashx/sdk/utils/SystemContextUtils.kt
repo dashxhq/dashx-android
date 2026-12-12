@@ -27,38 +27,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.Inet4Address
-import java.net.Inet6Address
-import java.net.NetworkInterface
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 private val displayMetricsInfo by lazy { Resources.getSystem().displayMetrics }
-
-fun getIpHostAddresses(): HashMap<String, String> {
-    val ipAddressHashMap = hashMapOf<String, String>()
-    // NetworkInterface.getNetworkInterfaces() throws SocketException on some
-    // devices/network states — return whatever we have rather than crashing.
-    runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull()?.map { networkInterface ->
-        networkInterface.inetAddresses?.toList()?.filter {
-            !it.isLoopbackAddress && (it is Inet4Address || it is Inet6Address)
-        }?.map {
-            when (it) {
-                is Inet4Address -> {
-                    ipAddressHashMap.put(SystemContextConstants.IPV4, it.hostAddress ?: "")
-                }
-                is Inet6Address -> {
-                    ipAddressHashMap.put(SystemContextConstants.IPV6, it.hostAddress ?: "")
-                }
-                else -> {
-
-                }
-            }
-        }
-    }
-    return ipAddressHashMap
-}
 
 fun getAppLocale(context: Context): Locale? {
     val configuration = context.resources.configuration

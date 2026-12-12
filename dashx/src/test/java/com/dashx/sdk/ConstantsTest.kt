@@ -29,6 +29,12 @@ class ConstantsTest {
         assertEquals("Push Notification Tapped", EVENT_NOTIFICATION_NAVIGATED)
     }
 
+    /** Wire contract: the API replaces an ipV4 that is not an IP with the request's IP. */
+    @Test
+    fun unknownIpV4_isNotAnIpAddress() {
+        assertEquals("NA", SystemContextConstants.UNKNOWN_IPV4)
+    }
+
     @Test
     fun userAttributes_haveExpectedKeys() {
         assertEquals("uid", UserAttributes.UID)

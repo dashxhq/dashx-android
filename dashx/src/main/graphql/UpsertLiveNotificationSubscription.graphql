@@ -1,0 +1,6 @@
+mutation UpsertLiveNotificationSubscription($input: UpsertLiveNotificationSubscriptionInput!) {
+    upsertLiveNotificationSubscription(input: $input) {
+        success
+        liveNotificationId
+    }
+}
