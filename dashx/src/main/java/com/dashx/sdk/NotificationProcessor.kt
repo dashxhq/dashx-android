@@ -23,8 +23,8 @@ class NotificationProcessor {
                 return
             }
 
-            val isLiveUpdate = extras?.containsKey(NotificationReceiver.LIVE_UPDATE_ACTIVITY_KEY) == true
-            if (!isLiveUpdate) DashX.trackMessageOrPersist(context, payload.id, TrackMessageStatus.OPENED)
+            val isLiveNotification = extras?.containsKey(NotificationReceiver.LIVE_NOTIFICATION_KEY) == true
+            if (!isLiveNotification) DashX.trackMessageOrPersist(context, payload.id, TrackMessageStatus.OPENED)
 
             if (context !is Activity) {
                 DashXLog.e(tag, "'context' must be an instance of Activity class")
@@ -35,7 +35,7 @@ class NotificationProcessor {
             val navigationAction = payload.resolveNavigationAction(actionButtonId)
 
             // Without a navigation action the tap opens the fallback URL, whose campaign the tap carries.
-            if (!isLiveUpdate) {
+            if (!isLiveNotification) {
                 val fallbackUrl = if (navigationAction == null) resolveClickUrl(payload, extras, actionButtonId) else null
                 DashX.trackNotificationNavigationOrPersist(context, navigationAction, payload.id, fallbackUrl)
             }

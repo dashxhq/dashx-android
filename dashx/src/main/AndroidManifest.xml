@@ -4,7 +4,7 @@
     <uses-sdk tools:overrideLibrary="androidx.security.crypto" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Lets Android 16 promote Live Updates to the status bar and lock screen. Normal, not
+    <!-- Lets Android 16 promote Live Notifications to the status bar and lock screen. Normal, not
          runtime; an app can drop it with tools:node="remove". -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" />

@@ -1,5 +1,0 @@
-mutation TrackLiveActivityEvent($input: TrackLiveActivityEventInput!) {
-    trackLiveActivityEvent(input: $input) {
-        success
-    }
-}

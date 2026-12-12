@@ -10,16 +10,16 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 
-/** One revision of a Live Update, as DashX sends it in the `dashx_live_update` data value. */
+/** One revision of a Live Notification, as DashX sends it in the `dashx_live_notification` data value. */
 @Serializable
-data class DashXLiveUpdate(
-    val activityKey: String,
-    val activityType: String,
+data class DashXLiveNotification(
+    val notificationKey: String,
+    val notificationType: String,
     val event: Event,
     val sequence: Int = 0,
-    /** Epoch seconds; increases with every revision of the activity. */
+    /** Epoch seconds; increases with every revision of the Live Notification. */
     val timestamp: Long = 0,
-    /** Epoch seconds after which the activity is over even without an end. */
+    /** Epoch seconds after which the Live Notification is over even without an end. */
     val expiresAt: Long? = null,
     val state: JsonObject = JsonObject(emptyMap()),
     /** Sent with the start only. */
@@ -29,9 +29,9 @@ data class DashXLiveUpdate(
     val staleAt: Long? = null,
     /** Epoch seconds the ended notification is removed at, for an end that set one. */
     val dismissAt: Long? = null,
-    val dismissPolicy: DashXLiveUpdateDismissPolicy? = null,
-    /** The run this revision belongs to; absent for an activity the app started itself. */
-    val liveActivityId: String? = null,
+    val dismissPolicy: DashXLiveNotificationDismissPolicy? = null,
+    /** The run this revision belongs to; absent for a Live Notification the app started itself. */
+    val liveNotificationId: String? = null,
 ) {
     @Serializable
     enum class Event { START, UPDATE, END }
@@ -78,7 +78,7 @@ data class DashXLiveUpdate(
 }
 
 @Serializable
-data class DashXLiveUpdateDismissPolicy(
+data class DashXLiveNotificationDismissPolicy(
     val kind: Kind = Kind.DEFAULT,
     val afterSeconds: Int? = null,
 ) {
@@ -90,24 +90,24 @@ data class DashXLiveUpdateDismissPolicy(
     }
 
     companion object {
-        @JvmField val DEFAULT = DashXLiveUpdateDismissPolicy()
-        @JvmField val IMMEDIATE = DashXLiveUpdateDismissPolicy(Kind.IMMEDIATE)
+        @JvmField val DEFAULT = DashXLiveNotificationDismissPolicy()
+        @JvmField val IMMEDIATE = DashXLiveNotificationDismissPolicy(Kind.IMMEDIATE)
 
         @JvmStatic
-        fun afterSeconds(seconds: Int) = DashXLiveUpdateDismissPolicy(Kind.AFTER_SECONDS, seconds)
+        fun afterSeconds(seconds: Int) = DashXLiveNotificationDismissPolicy(Kind.AFTER_SECONDS, seconds)
     }
 }
 
 /**
- * Renders the Live Updates of one activity type in place of the SDK's notification. DashX still
+ * Renders the Live Notifications of one notification type in place of the SDK's notification. DashX still
  * drops revisions older than the one shown, and ends and times them out.
  */
-fun interface DashXLiveUpdateHandler {
+fun interface DashXLiveNotificationHandler {
     /**
      * The notification to post for [update], or null to show nothing for it. Called off the main
-     * thread; posted under the activity's tray identity, so it replaces the previous one.
+     * thread; posted under the Live Notification's tray identity, so it replaces the previous one.
      */
-    fun buildNotification(context: Context, update: DashXLiveUpdate): Notification?
+    fun buildNotification(context: Context, update: DashXLiveNotification): Notification?
 }
 
 private fun JsonObject.string(key: String): String? =

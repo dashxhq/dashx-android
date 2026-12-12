@@ -1,0 +1,5 @@
+mutation TrackLiveNotificationEvent($input: TrackLiveNotificationEventInput!) {
+    trackLiveNotificationEvent(input: $input) {
+        success
+    }
+}

@@ -17,9 +17,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Posts Live Updates and reads back what the system shows. */
+/** Posts Live Notifications and reads back what the system shows. */
 @RunWith(AndroidJUnit4::class)
-class LiveUpdateRenderingTest {
+class LiveNotificationRenderingTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val manager = context.getSystemService(NotificationManager::class.java)
@@ -32,27 +32,27 @@ class LiveUpdateRenderingTest {
             instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
         }
         manager.cancelAll()
-        context.getSharedPreferences("com.dashx.android.live_updates", 0).edit().clear().commit()
+        context.getSharedPreferences("com.dashx.android.live_notifications", 0).edit().clear().commit()
     }
 
     @After
     fun tearDown() {
-        LiveUpdateManager.unregisterHandler(LOCAL_TYPE)
+        LiveNotificationManager.unregisterHandler(LOCAL_TYPE)
     }
 
     private fun push(event: String, sequence: Int, state: String, extra: String = "") {
-        LiveUpdateManager.handlePush(
+        LiveNotificationManager.handlePush(
             context,
             """
             {
-              "activityKey": "$key",
-              "activityType": "DashXDefaultActivityAttributes",
+              "notificationKey": "$key",
+              "notificationType": "DashXDefaultActivityAttributes",
               "event": "$event",
               "sequence": $sequence,
               "timestamp": ${now + sequence},
               "expiresAt": ${now + 3600},
               "state": $state,
-              "android": { "smallIcon": "ic_live_update_test", "deepLinkUrl": "myapp://orders/1" }
+              "android": { "smallIcon": "ic_live_notification_test", "deepLinkUrl": "myapp://orders/1" }
               $extra
             }
             """
@@ -64,7 +64,7 @@ class LiveUpdateRenderingTest {
         val deadline = SystemClock.uptimeMillis() + 3000
         while (true) {
             val notification = manager.activeNotifications
-                .firstOrNull { it.tag == LiveUpdateRenderer.trayTag(key) }?.notification
+                .firstOrNull { it.tag == LiveNotificationRenderer.trayTag(key) }?.notification
             if (until(notification) || SystemClock.uptimeMillis() > deadline) return notification
             SystemClock.sleep(50)
         }
@@ -73,7 +73,7 @@ class LiveUpdateRenderingTest {
     private fun Notification?.progress() = this?.extras?.getInt(Notification.EXTRA_PROGRESS, -1)
 
     @Test
-    fun anActivityRunsFromStartThroughItsUpdatesToItsEnd() {
+    fun aLiveNotificationRunsFromStartThroughItsUpdatesToItsEnd() {
         push("START", 1, """{"title":"Preparing","body":"Kitchen started","shortCriticalText":"14 min","progress":{"current":25,"total":100}}""")
         val started = shown { it != null }
         assertNotNull(started)
@@ -89,7 +89,7 @@ class LiveUpdateRenderingTest {
             assertEquals("14 min", started.shortCriticalText)
             // Promotion is on from Android 16 QPR1, Build.VERSION_CODES_FULL.BAKLAVA_1.
             if (Build.VERSION.SDK_INT_FULL >= 3_600_001) {
-                assertTrue(Api36LiveUpdateHelper.canPostPromotedNotifications(context))
+                assertTrue(Api36LiveNotificationHelper.canPostPromotedNotifications(context))
                 assertTrue("the system promoted it", started.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
             }
         }
@@ -104,7 +104,7 @@ class LiveUpdateRenderingTest {
         push("END", 4, """{"title":"Delivered"}""", """, "dismissPolicy": {"kind":"AFTER_SECONDS","afterSeconds":300}, "dismissAt": ${now + 300}""")
         val ended = shown { it?.extras?.getString(Notification.EXTRA_TITLE) == "Delivered" }
         assertNotNull(ended)
-        assertFalse("an ended activity can be swiped away", ended!!.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertFalse("an ended Live Notification can be swiped away", ended!!.flags and Notification.FLAG_ONGOING_EVENT != 0)
         assertNull("removing an ended card is no dismissal", ended.deleteIntent)
         if (Build.VERSION.SDK_INT >= 36) {
             assertFalse(ended.extras.getBoolean("android.requestPromotedOngoing"))
@@ -118,9 +118,9 @@ class LiveUpdateRenderingTest {
     /** The app's own calls, made back to back from the main thread, land in call order. */
     @Test
     fun localCallsMadeBackToBackApplyInOrder() {
-        val smallIcon = context.resources.getIdentifier("ic_live_update_test", "drawable", context.packageName)
-        LiveUpdateManager.registerHandler(LOCAL_TYPE) { handlerContext, update ->
-            Notification.Builder(handlerContext, LiveUpdateRenderer.CHANNEL_ID)
+        val smallIcon = context.resources.getIdentifier("ic_live_notification_test", "drawable", context.packageName)
+        LiveNotificationManager.registerHandler(LOCAL_TYPE) { handlerContext, update ->
+            Notification.Builder(handlerContext, LiveNotificationRenderer.CHANNEL_ID)
                 .setSmallIcon(smallIcon)
                 .setContentTitle(update.title)
                 .build()
@@ -130,8 +130,8 @@ class LiveUpdateRenderingTest {
         }
 
         instrumentation.runOnMainSync {
-            LiveUpdateManager.start(context, key, LOCAL_TYPE, state("Preparing"), null)
-            LiveUpdateManager.update(context, key, state("On the way"))
+            LiveNotificationManager.start(context, key, LOCAL_TYPE, state("Preparing"), null)
+            LiveNotificationManager.update(context, key, state("On the way"))
         }
         assertEquals(
             "the update finds the start before it",
@@ -140,8 +140,8 @@ class LiveUpdateRenderingTest {
         )
 
         instrumentation.runOnMainSync {
-            LiveUpdateManager.update(context, key, state("Almost there"))
-            LiveUpdateManager.end(context, key, null, DashXLiveUpdateDismissPolicy.IMMEDIATE)
+            LiveNotificationManager.update(context, key, state("Almost there"))
+            LiveNotificationManager.end(context, key, null, DashXLiveNotificationDismissPolicy.IMMEDIATE)
         }
         assertNull("the update before the end does not bring the card back", shown { it == null })
         SystemClock.sleep(500)

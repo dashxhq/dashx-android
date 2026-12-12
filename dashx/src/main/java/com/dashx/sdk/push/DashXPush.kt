@@ -38,10 +38,10 @@ object DashXPush {
 
     @Volatile internal var displayDecider: DashXNotificationDisplayDecider? = null
 
-    private const val LIVE_UPDATE_KEY = "dashx_live_update"
+    private const val LIVE_NOTIFICATION_KEY = "dashx_live_notification"
 
     fun isDashXMessage(remoteMessage: RemoteMessage): Boolean =
-        remoteMessage.data.containsKey("dashx") || remoteMessage.data.containsKey(LIVE_UPDATE_KEY)
+        remoteMessage.data.containsKey("dashx") || remoteMessage.data.containsKey(LIVE_NOTIFICATION_KEY)
 
     fun onNewToken(token: String) {
         DashX.onNewPushToken(token)
@@ -58,11 +58,11 @@ object DashXPush {
      * double-handling a suppressed chat push.
      */
     fun handleMessage(context: Context, remoteMessage: RemoteMessage): Boolean {
-        remoteMessage.data[LIVE_UPDATE_KEY]?.let { liveUpdate ->
+        remoteMessage.data[LIVE_NOTIFICATION_KEY]?.let { liveNotification ->
             try {
-                LiveUpdateManager.handlePush(context, liveUpdate)
+                LiveNotificationManager.handlePush(context, liveNotification)
             } catch (t: Throwable) {
-                DashXLog.e(TAG, "Cannot handle Live Update: ${t.message ?: t::class.java.simpleName}")
+                DashXLog.e(TAG, "Cannot handle Live Notification: ${t.message ?: t::class.java.simpleName}")
             }
             return true
         }

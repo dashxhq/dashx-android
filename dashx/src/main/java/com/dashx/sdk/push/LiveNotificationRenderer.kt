@@ -23,7 +23,7 @@ import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 
 /** How one revision is shown, decided without Android so it can be tested on the JVM. */
-internal data class LiveUpdatePresentation(
+internal data class LiveNotificationPresentation(
     /** Remove the notification instead of posting one. */
     val cancel: Boolean,
     val ongoing: Boolean,
@@ -35,7 +35,7 @@ internal data class LiveUpdatePresentation(
     val etaMillis: Long?,
     val progress: ProgressPlan?,
     val alerting: Boolean,
-    /** Only a running activity reports its dismissal: removing an ended one is no dismissal. */
+    /** Only a running Live Notification reports its dismissal: removing an ended one is no dismissal. */
     val reportsDismissal: Boolean,
 ) {
     data class ProgressPlan(
@@ -49,19 +49,19 @@ internal data class LiveUpdatePresentation(
     )
 
     companion object {
-        fun of(update: DashXLiveUpdate, nowSeconds: Long): LiveUpdatePresentation {
-            val ending = update.event == DashXLiveUpdate.Event.END
+        fun of(update: DashXLiveNotification, nowSeconds: Long): LiveNotificationPresentation {
+            val ending = update.event == DashXLiveNotification.Event.END
             val dismissNow = ending && (
-                update.dismissPolicy?.kind == DashXLiveUpdateDismissPolicy.Kind.IMMEDIATE ||
+                update.dismissPolicy?.kind == DashXLiveNotificationDismissPolicy.Kind.IMMEDIATE ||
                     update.dismissAt?.let { it <= nowSeconds } == true
                 )
             val removeAt = if (ending) update.dismissAt else update.expiresAt
-            return LiveUpdatePresentation(
+            return LiveNotificationPresentation(
                 cancel = dismissNow,
                 ongoing = !ending,
                 timeoutMs = removeAt?.let { (it - nowSeconds).coerceAtLeast(1) * 1000 },
                 channelId = update.android?.channelId
-                    ?: if (update.alert != null) LiveUpdateRenderer.ALERT_CHANNEL_ID else LiveUpdateRenderer.CHANNEL_ID,
+                    ?: if (update.alert != null) LiveNotificationRenderer.ALERT_CHANNEL_ID else LiveNotificationRenderer.CHANNEL_ID,
                 title = update.title ?: update.alertTitle,
                 text = update.body ?: update.alertBody,
                 shortCriticalText = update.shortCriticalText,
@@ -72,7 +72,7 @@ internal data class LiveUpdatePresentation(
             )
         }
 
-        private fun progressPlan(progress: DashXLiveUpdate.Progress): ProgressPlan? {
+        private fun progressPlan(progress: DashXLiveNotification.Progress): ProgressPlan? {
             val segments = progress.segments
                 .map { it.length.roundToInt().coerceAtLeast(1) to it.color }
                 .ifEmpty {
@@ -103,22 +103,22 @@ internal data class LiveUpdatePresentation(
 }
 
 /**
- * Posts Live Updates. On Android 16 it builds a [Notification.ProgressStyle] notification that asks
- * to be promoted to a Live Update; on Android 8 to 15 an ongoing progress notification.
+ * Posts Live Notifications. On Android 16 it builds a [Notification.ProgressStyle] notification that asks
+ * to be promoted to an Android Live Update; on Android 8 to 15 an ongoing progress notification.
  */
-internal object LiveUpdateRenderer {
-    private const val TAG = "LiveUpdateRenderer"
-    internal const val CHANNEL_ID = "dashx_live_updates_channel"
-    internal const val ALERT_CHANNEL_ID = "dashx_live_update_alerts_channel"
-    private const val TAG_PREFIX = "dashx_la:"
+internal object LiveNotificationRenderer {
+    private const val TAG = "LiveNotificationRenderer"
+    internal const val CHANNEL_ID = "dashx_live_notifications_channel"
+    internal const val ALERT_CHANNEL_ID = "dashx_live_notification_alerts_channel"
+    private const val TAG_PREFIX = "dashx_ln:"
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun trayTag(activityKey: String) = TAG_PREFIX + activityKey
+    fun trayTag(notificationKey: String) = TAG_PREFIX + notificationKey
 
-    fun show(context: Context, update: DashXLiveUpdate, handler: DashXLiveUpdateHandler?, nowSeconds: Long) {
-        val presentation = LiveUpdatePresentation.of(update, nowSeconds)
-        val tag = trayTag(update.activityKey)
+    fun show(context: Context, update: DashXLiveNotification, handler: DashXLiveNotificationHandler?, nowSeconds: Long) {
+        val presentation = LiveNotificationPresentation.of(update, nowSeconds)
+        val tag = trayTag(update.notificationKey)
         val manager = NotificationManagerCompat.from(context)
         if (presentation.cancel) {
             manager.cancel(tag, tag.hashCode())
@@ -144,7 +144,7 @@ internal object LiveUpdateRenderer {
             }
             manager.notify(tag, tag.hashCode(), notification)
         } catch (t: Throwable) {
-            DashXLog.e(TAG, "Cannot post Live Update ${update.activityKey}: ${t.message ?: t::class.java.simpleName}")
+            DashXLog.e(TAG, "Cannot post Live Notification ${update.notificationKey}: ${t.message ?: t::class.java.simpleName}")
         }
     }
 
@@ -154,8 +154,8 @@ internal object LiveUpdateRenderer {
      */
     private fun withSdkHandling(
         context: Context,
-        update: DashXLiveUpdate,
-        presentation: LiveUpdatePresentation,
+        update: DashXLiveNotification,
+        presentation: LiveNotificationPresentation,
         notification: Notification,
     ): Notification {
         val reportsDismissal = presentation.reportsDismissal && notification.deleteIntent == null
@@ -168,8 +168,8 @@ internal object LiveUpdateRenderer {
             .build()
     }
 
-    fun cancel(context: Context, activityKey: String) {
-        val tag = trayTag(activityKey)
+    fun cancel(context: Context, notificationKey: String) {
+        val tag = trayTag(notificationKey)
         NotificationManagerCompat.from(context).cancel(tag, tag.hashCode())
     }
 
@@ -177,7 +177,7 @@ internal object LiveUpdateRenderer {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Live updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                NotificationChannel(CHANNEL_ID, "Live notifications", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     setSound(null, null)
                     enableVibration(false)
                 }
@@ -185,12 +185,12 @@ internal object LiveUpdateRenderer {
         }
         if (manager.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
             manager.createNotificationChannel(
-                NotificationChannel(ALERT_CHANNEL_ID, "Live update alerts", NotificationManager.IMPORTANCE_HIGH)
+                NotificationChannel(ALERT_CHANNEL_ID, "Live notification alerts", NotificationManager.IMPORTANCE_HIGH)
             )
         }
     }
 
-    private fun build(context: Context, update: DashXLiveUpdate, presentation: LiveUpdatePresentation): Notification {
+    private fun build(context: Context, update: DashXLiveNotification, presentation: LiveNotificationPresentation): Notification {
         val title = presentation.title ?: appLabel(context)
         val contentIntent = contentIntent(context, update, title, presentation.text)
         val deleteIntent = if (presentation.reportsDismissal) dismissIntent(context, update) else null
@@ -199,7 +199,7 @@ internal object LiveUpdateRenderer {
         val largeIcon = update.android?.largeIcon?.let { NotificationRenderer.largeIconFor(context, it) }
 
         if (Build.VERSION.SDK_INT >= 36) {
-            return Api36LiveUpdateHelper.build(
+            return Api36LiveNotificationHelper.build(
                 context, presentation, title, smallIcon, accentColor, largeIcon, contentIntent, deleteIntent
             )
         }
@@ -231,22 +231,22 @@ internal object LiveUpdateRenderer {
 
     /**
      * Opens through [NotificationReceiver], so a tap reaches `onNotificationClicked` like any
-     * DashX notification, with the activity key as its id and `deepLinkUrl` as its url.
+     * DashX notification, with the notification key as its id and `deepLinkUrl` as its url.
      */
-    private fun contentIntent(context: Context, update: DashXLiveUpdate, title: String, text: String?): PendingIntent {
+    private fun contentIntent(context: Context, update: DashXLiveNotification, title: String, text: String?): PendingIntent {
         val payload = DashXPayload(
-            id = update.activityKey,
+            id = update.notificationKey,
             title = title,
             body = text,
             url = update.android?.deepLinkUrl,
-            tag = trayTag(update.activityKey),
+            tag = trayTag(update.notificationKey),
         )
         val receiverIntent = Intent(context, NotificationReceiver::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra(NotificationReceiver.DASHX_PAYLOAD_JSON, json.encodeToString(DashXPayload.serializer(), payload))
-            .putExtra(NotificationReceiver.LIVE_UPDATE_ACTIVITY_KEY, update.activityKey)
+            .putExtra(NotificationReceiver.LIVE_NOTIFICATION_KEY, update.notificationKey)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val requestCode = trayTag(update.activityKey).hashCode()
+        val requestCode = trayTag(update.notificationKey).hashCode()
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: return PendingIntent.getActivity(context, requestCode, receiverIntent, flags)
         launchIntent.setPackage(null)
@@ -259,15 +259,15 @@ internal object LiveUpdateRenderer {
      * Each run, or card the app started, gets its own intent, as a replacement's would otherwise
      * overwrite the extras of the one the user is swiping.
      */
-    private fun dismissIntent(context: Context, update: DashXLiveUpdate): PendingIntent =
+    private fun dismissIntent(context: Context, update: DashXLiveNotification): PendingIntent =
         PendingIntent.getBroadcast(
             context,
-            "${trayTag(update.activityKey)}:${update.liveActivityId ?: "local:${update.timestamp}"}".hashCode(),
+            "${trayTag(update.notificationKey)}:${update.liveNotificationId ?: "local:${update.timestamp}"}".hashCode(),
             Intent(context, NotificationDismissedReceiver::class.java)
-                .setAction(NotificationDismissedReceiver.ACTION_DISMISS_LIVE_UPDATE)
-                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_ACTIVITY_KEY, update.activityKey)
-                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_ACTIVITY_ID, update.liveActivityId)
-                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_UPDATE_TIMESTAMP, update.timestamp),
+                .setAction(NotificationDismissedReceiver.ACTION_DISMISS_LIVE_NOTIFICATION)
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_NOTIFICATION_KEY, update.notificationKey)
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_NOTIFICATION_ID, update.liveNotificationId)
+                .putExtra(NotificationDismissedReceiver.EXTRA_LIVE_NOTIFICATION_TIMESTAMP, update.timestamp),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -280,7 +280,7 @@ internal object LiveUpdateRenderer {
 
 /** Android 16 calls, kept apart so nothing older resolves them. */
 @RequiresApi(36)
-internal object Api36LiveUpdateHelper {
+internal object Api36LiveNotificationHelper {
     /** `Notification.EXTRA_REQUEST_PROMOTED_ONGOING`, public from API 36.1; Android 16 reads it already. */
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
@@ -289,7 +289,7 @@ internal object Api36LiveUpdateHelper {
 
     fun build(
         context: Context,
-        presentation: LiveUpdatePresentation,
+        presentation: LiveNotificationPresentation,
         title: String,
         smallIcon: Int,
         accentColor: Int?,
@@ -320,18 +320,18 @@ internal object Api36LiveUpdateHelper {
         return builder.build()
     }
 
-    private fun progressStyle(context: Context, plan: LiveUpdatePresentation.ProgressPlan): Notification.ProgressStyle {
+    private fun progressStyle(context: Context, plan: LiveNotificationPresentation.ProgressPlan): Notification.ProgressStyle {
         val style = Notification.ProgressStyle()
             .setProgressIndeterminate(plan.indeterminate)
             .setStyledByProgress(true)
         plan.segments.forEach { (length, color) ->
             style.addProgressSegment(Notification.ProgressStyle.Segment(length).apply {
-                LiveUpdateRenderer.parseColor(color ?: plan.color)?.let(::setColor)
+                LiveNotificationRenderer.parseColor(color ?: plan.color)?.let(::setColor)
             })
         }
         plan.points.forEach { (position, color) ->
             style.addProgressPoint(Notification.ProgressStyle.Point(position).apply {
-                LiveUpdateRenderer.parseColor(color)?.let(::setColor)
+                LiveNotificationRenderer.parseColor(color)?.let(::setColor)
             })
         }
         if (!plan.indeterminate) style.setProgress(plan.current)

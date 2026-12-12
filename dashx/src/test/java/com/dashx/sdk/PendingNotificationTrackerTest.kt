@@ -66,14 +66,14 @@ class PendingNotificationTrackerTest {
     }
 
     @Test
-    fun `a Live Update dismissal made before configure is reported for its run and account`() {
+    fun `a Live Notification dismissal made before configure is reported for its run and account`() {
         val store = InMemoryStore()
         val replayed = CopyOnWriteArrayList<Triple<String, String?, String?>>()
-        PendingNotificationTracker.liveUpdateDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
+        PendingNotificationTracker.liveNotificationDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val serializer = kotlinx.serialization.builtins.ListSerializer(PendingNotificationTracker.Entry.serializer())
 
-        PendingNotificationTracker.enqueueLiveUpdateDismissal(store, "order_1", "run-1")
+        PendingNotificationTracker.enqueueLiveNotificationDismissal(store, "order_1", "run-1")
         store.write(json.decodeFromString(serializer, json.encodeToString(serializer, store.read())))
         assertTrue(replayed.isEmpty())
         configured = true
@@ -87,10 +87,10 @@ class PendingNotificationTrackerTest {
     fun `a dismissal that failed to send waits for the next configure with its run and account`() {
         val store = InMemoryStore()
         val replayed = CopyOnWriteArrayList<Triple<String, String?, String?>>()
-        PendingNotificationTracker.liveUpdateDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
+        PendingNotificationTracker.liveNotificationDismissalReplay = { key, run, uid -> replayed.add(Triple(key, run, uid)) }
         configured = true
 
-        PendingNotificationTracker.enqueueLiveUpdateDismissal(
+        PendingNotificationTracker.enqueueLiveNotificationDismissal(
             store, "order_1", "run-1", replayNow = false, accountUid = "user_42"
         )
         assertTrue("replaying it now would fail the same way", replayed.isEmpty())

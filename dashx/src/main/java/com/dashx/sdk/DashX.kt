@@ -51,10 +51,10 @@ import com.dashx.android.utils.*
 import com.dashx.android.realtime.ConnectionState
 import com.dashx.android.realtime.ConnectionStateListener
 import com.dashx.android.realtime.RealtimeRuntime
-import com.dashx.android.push.Api36LiveUpdateHelper
-import com.dashx.android.push.DashXLiveUpdateDismissPolicy
-import com.dashx.android.push.DashXLiveUpdateHandler
-import com.dashx.android.push.LiveUpdateManager
+import com.dashx.android.push.Api36LiveNotificationHelper
+import com.dashx.android.push.DashXLiveNotificationDismissPolicy
+import com.dashx.android.push.DashXLiveNotificationHandler
+import com.dashx.android.push.LiveNotificationManager
 import com.dashx.android.push.PushRuntimeState
 import com.apollographql.apollo.api.http.HttpRequest
 import com.apollographql.apollo.api.http.HttpResponse
@@ -874,12 +874,12 @@ class DashX {
                     if (storedUserLeft(session, startSnapshot, current, storedUid)) {
                         pendingTerminations = com.dashx.android.chat.ChatCoordinator.detachUnresolvedLeases()
                         // A sign-out during the load skipped the teardown, which could not yet tell
-                        // whether a user was signed in: their Live Updates are still in the tray.
+                        // whether a user was signed in: their Live Notifications are still in the tray.
                         // Only reset() moves the anonymous uid, and it removed them itself; sweeping
                         // again could take a card the next user has started since.
                         if (current.anonymousUidRevision == startSnapshot.anonymousUidRevision) {
                             pendingTerminations = pendingTerminations +
-                                { applicationContext()?.let { LiveUpdateManager.endAll(it) } }
+                                { applicationContext()?.let { LiveNotificationManager.endAll(it) } }
                         }
                     }
 
@@ -1692,14 +1692,14 @@ class DashX {
             chatSessionJob = SupervisorJob()
             val terminations = com.dashx.android.chat.ChatCoordinator.detachAllSessions()
             pushRuntime.clearVisible()
-            // The next person to use the device must not see the outgoing user's Live Updates; an
+            // The next person to use the device must not see the outgoing user's Live Notifications; an
             // anonymous user's stay theirs once they sign in.
-            val endLiveUpdates: () -> Unit = if (signingOut || outgoing.uid != null || outgoing.identityToken != null) {
-                { applicationContext()?.let { LiveUpdateManager.endAll(it) } }
+            val endLiveNotifications: () -> Unit = if (signingOut || outgoing.uid != null || outgoing.identityToken != null) {
+                { applicationContext()?.let { LiveNotificationManager.endAll(it) } }
             } else {
                 {}
             }
-            return listOf(unbound, endLiveUpdates) + terminations
+            return listOf(unbound, endLiveNotifications) + terminations
         }
 
         /** Drops the provider and its load in flight; what it returns tells the load's waiters. */
@@ -3586,19 +3586,19 @@ class DashX {
             com.dashx.android.push.DashXPush.displayDecider = decider
         }
 
-        // ---- Live Updates ----
+        // ---- Live Notifications ----
 
         /**
-         * Whether Android 16 may promote this app's Live Updates to the status bar and lock screen.
+         * Whether Android 16 may promote this app's Live Notifications to the status bar and lock screen.
          * False before Android 16, before [configure], and once the user turns promotion off.
          */
         fun canPostPromotedNotifications(): Boolean {
             val context = context ?: return false
-            return Build.VERSION.SDK_INT >= 36 && Api36LiveUpdateHelper.canPostPromotedNotifications(context)
+            return Build.VERSION.SDK_INT >= 36 && Api36LiveNotificationHelper.canPostPromotedNotifications(context)
         }
 
         /**
-         * Opens the system screen where the user allows Live Updates to be promoted, or this app's
+         * Opens the system screen where the user allows Live Notifications to be promoted, or this app's
          * notification settings where there is none.
          */
         fun openPromotedNotificationSettings(context: Context) {
@@ -3615,45 +3615,45 @@ class DashX {
                 .onFailure { DashXLog.e(tag, "Cannot open notification settings: ${it.message}") }
         }
 
-        /** Renders the Live Updates of [activityType] with [handler] instead of the SDK's notification. */
-        fun registerLiveUpdateHandler(activityType: String, handler: DashXLiveUpdateHandler) {
-            LiveUpdateManager.registerHandler(activityType, handler)
+        /** Renders the Live Notifications of [notificationType] with [handler] instead of the SDK's notification. */
+        fun registerLiveNotificationHandler(notificationType: String, handler: DashXLiveNotificationHandler) {
+            LiveNotificationManager.registerHandler(notificationType, handler)
         }
 
-        fun unregisterLiveUpdateHandler(activityType: String) {
-            LiveUpdateManager.unregisterHandler(activityType)
+        fun unregisterLiveNotificationHandler(notificationType: String) {
+            LiveNotificationManager.unregisterHandler(notificationType)
         }
 
         /**
-         * Shows a Live Update the app starts itself, and records it in DashX for the identified user
+         * Shows a Live Notification the app starts itself, and records it in DashX for the identified user
          * so the server can update and end it on this device. Runs for 8 hours unless ended.
          */
         @JvmOverloads
-        fun startLiveUpdate(
-            activityKey: String,
-            activityType: String,
+        fun startLiveNotification(
+            notificationKey: String,
+            notificationType: String,
             state: JsonObject,
             attributes: JsonObject? = null
         ) {
-            val context = context ?: return DashXLog.e(tag, "configure() must be called before startLiveUpdate()")
-            LiveUpdateManager.start(context, activityKey, activityType, state, attributes)
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before startLiveNotification()")
+            LiveNotificationManager.start(context, notificationKey, notificationType, state, attributes)
         }
 
-        /** Shows a new [state] for a Live Update on this device only; DashX is not told. */
-        fun updateLiveUpdate(activityKey: String, state: JsonObject) {
-            val context = context ?: return DashXLog.e(tag, "configure() must be called before updateLiveUpdate()")
-            LiveUpdateManager.update(context, activityKey, state)
+        /** Shows a new [state] for a Live Notification on this device only; DashX is not told. */
+        fun updateLiveNotification(notificationKey: String, state: JsonObject) {
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before updateLiveNotification()")
+            LiveNotificationManager.update(context, notificationKey, state)
         }
 
-        /** Ends a Live Update on this device only, showing [state] when given; DashX is not told. */
+        /** Ends a Live Notification on this device only, showing [state] when given; DashX is not told. */
         @JvmOverloads
-        fun endLiveUpdate(
-            activityKey: String,
+        fun endLiveNotification(
+            notificationKey: String,
             state: JsonObject? = null,
-            dismissPolicy: DashXLiveUpdateDismissPolicy = DashXLiveUpdateDismissPolicy.DEFAULT
+            dismissPolicy: DashXLiveNotificationDismissPolicy = DashXLiveNotificationDismissPolicy.DEFAULT
         ) {
-            val context = context ?: return DashXLog.e(tag, "configure() must be called before endLiveUpdate()")
-            LiveUpdateManager.end(context, activityKey, state, dismissPolicy)
+            val context = context ?: return DashXLog.e(tag, "configure() must be called before endLiveNotification()")
+            LiveNotificationManager.end(context, notificationKey, state, dismissPolicy)
         }
 
         /** Manually flush the offline event queue. */

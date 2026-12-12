@@ -6,26 +6,26 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 
 ### Added
 
-- **Live Updates.** A Live Update DashX sends (a `dashx_live_update` data message) is shown as an
+- **Live Notifications.** A Live Notification DashX sends (a `dashx_live_notification` data message) is shown as an
   ongoing progress notification that DashX updates and ends. On Android 16 it uses
   `Notification.ProgressStyle` with `shortCriticalText` and asks to be promoted to the status bar
   and lock screen; on Android 8 to 15 it is an ongoing notification with a progress bar. A revision
   that arrives late or twice is dropped, a running one is removed at `expiresAt`, and an ended one
   is removed as its dismiss policy says. A tap opens through `NotificationReceiver`, so
-  `onNotificationClicked` receives it with the activity key as its id and `deepLinkUrl` as its url.
+  `onNotificationClicked` receives it with the notification key as its id and `deepLinkUrl` as its url.
   A card the user swipes away is reported to DashX, which stops sending it to the device; a swipe
   made before `configure()` is reported once configured. A dismissal belongs to the run swiped
-  (`DashXLiveUpdate.liveActivityId`): it never reaches a later run of the same activity key, and
+  (`DashXLiveNotification.liveNotificationId`): it never reaches a later run of the same notification key, and
   a later run shows even when FCM delivers only its update. Signing out or switching to another
-  user removes the outgoing user's Live Updates from the device.
-- `DashX.registerLiveUpdateHandler(activityType, handler)` renders an activity type's Live Updates
+  user removes the outgoing user's Live Notifications from the device.
+- `DashX.registerLiveNotificationHandler(notificationType, handler)` renders a notification type's Live Notifications
   with the app's own notification, which DashX still times out like its own and, unless it has a
   delete intent, reports the user dismissing.
-- `DashX.startLiveUpdate`, `updateLiveUpdate` and `endLiveUpdate` show a Live Update the app runs
+- `DashX.startLiveNotification`, `updateLiveNotification` and `endLiveNotification` show a Live Notification the app runs
   itself. A start is recorded in DashX for the identified user, so the server can update and end
   it on this device; updates and ends stay on the device.
 - `DashX.canPostPromotedNotifications()` and `DashX.openPromotedNotificationSettings(context)`.
-- The `POST_PROMOTED_NOTIFICATIONS` permission, which Android 16 needs to promote a Live Update.
+- The `POST_PROMOTED_NOTIFICATIONS` permission, which Android 16 needs to promote a Live Notification.
   It is a normal permission; remove it with `tools:node="remove"` to opt out.
 
 ### Changed

@@ -12,8 +12,8 @@ class NotificationReceiver : Activity() {
         const val DASHX_PAYLOAD_JSON = "com.dashx.android.DASHX_PAYLOAD_JSON"
         /** Set for [NotificationCompat.Action] taps; matches [ActionButton.identifier]. */
         const val NOTIFICATION_ACTION_BUTTON_ID = "com.dashx.android.NOTIFICATION_ACTION_BUTTON_ID"
-        /** Set for a Live Update tap; it has no DashX message to track. */
-        const val LIVE_UPDATE_ACTIVITY_KEY = "com.dashx.android.LIVE_UPDATE_ACTIVITY_KEY"
+        /** Set for a Live Notification tap; it has no DashX message to track. */
+        const val LIVE_NOTIFICATION_KEY = "com.dashx.android.LIVE_NOTIFICATION_KEY"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
