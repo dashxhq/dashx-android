@@ -38,7 +38,7 @@ dependencyResolutionManagement {
 
 ```groovy
 dependencies {
-    implementation 'com.dashx:dashx-android:1.8.1'
+    implementation 'com.dashx:dashx-android:1.9.0'
 }
 ```
 
