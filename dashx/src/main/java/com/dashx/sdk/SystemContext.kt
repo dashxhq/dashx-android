@@ -159,9 +159,7 @@ class SystemContext {
     }
 
     private fun setIpAddress() {
-        val ipAddressHashMap = getIpHostAddresses()
-        put(IPV4, ipAddressHashMap[IPV4] ?: "")
-        put(IPV6, ipAddressHashMap[IPV6] ?: "")
+        put(IPV4, SystemContextConstants.UNKNOWN_IPV4)
     }
 
     private fun setAppInfo() {

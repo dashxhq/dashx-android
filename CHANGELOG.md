@@ -33,6 +33,13 @@ All notable changes to `dashx-android` are documented in this file. Format loose
 - `compileSdk` is 36. `minSdk`, `targetSdk`, the Kotlin version and the AndroidX floors are
   unchanged, so apps need no build changes.
 
+### Fixed
+
+- **Events get a location on Wi-Fi.** The SDK sent the device's own interface address as `ipV4`,
+  usually a private one on Wi-Fi, which the API kept and could not locate. It now sends
+  `ipV4: "NA"` and no `ipV6`, as the web SDK does, so the API uses the IP the request came from,
+  over IPv4 or IPv6. `SystemContext.getIpAddress()` reports these values.
+
 ## [1.8.1] — 2026-12-08
 
 ### Fixed

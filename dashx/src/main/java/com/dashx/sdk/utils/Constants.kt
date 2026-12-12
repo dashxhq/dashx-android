@@ -77,6 +77,13 @@ object SystemContextConstants {
     const val IPV4 = "ipV4"
     const val IPV6 = "ipV6"
 
+    /**
+     * Sent as [IPV4], as the web SDK does. The device sees only its own interface address, often a
+     * private one that no IP database locates, so the API uses the IP the request came from, over
+     * IPv4 or IPv6, when this is not one.
+     */
+    const val UNKNOWN_IPV4 = "NA"
+
     // App
     const val APP = "app"
     const val NAMESPACE = "namespace"
