@@ -1,0 +1,8 @@
+query CheckLiveNotificationDismissals($input: CheckLiveNotificationDismissalsInput!) {
+    checkLiveNotificationDismissals(input: $input) {
+        dismissals {
+            notificationKey
+            heldUntil
+        }
+    }
+}
