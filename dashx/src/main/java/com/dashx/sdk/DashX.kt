@@ -54,6 +54,7 @@ import com.dashx.android.realtime.RealtimeRuntime
 import com.dashx.android.push.Api36LiveNotificationHelper
 import com.dashx.android.push.DashXLiveNotificationDismissPolicy
 import com.dashx.android.push.DashXLiveNotificationHandler
+import com.dashx.android.push.DashXLiveNotificationOptions
 import com.dashx.android.push.LiveNotificationManager
 import com.dashx.android.push.PushRuntimeState
 import com.apollographql.apollo.api.http.HttpRequest
@@ -385,11 +386,13 @@ class DashX {
                         pushRuntime.setForeground(true)
                         realtimeRuntime?.onForeground()
                         com.dashx.android.chat.ChatCoordinator.onAppForegrounded()
+                        applicationContext()?.let { LiveNotificationManager.onForeground(it) }
                     }
                     override fun onStop(owner: LifecycleOwner) {
                         lifecycleForeground = false
                         pushRuntime.setForeground(false)
                         realtimeRuntime?.onBackground()
+                        applicationContext()?.let { LiveNotificationManager.onBackground(it) }
                     }
                 }
                 lifecycleObserver = observer
@@ -523,6 +526,13 @@ class DashX {
                 // Runs from a BroadcastReceiver, where a throw kills the process.
                 runCatching { listener.onNotificationDismissed(payload) }
                     .onFailure { DashXLog.e(tag, "onNotificationDismissed threw: ${it.message}") }
+            }
+        }
+
+        internal fun dispatchLiveNotificationDismissed(notificationKey: String, liveNotificationId: String?) {
+            for (listener in notificationListeners) {
+                runCatching { listener.onLiveNotificationDismissed(notificationKey, liveNotificationId) }
+                    .onFailure { DashXLog.e(tag, "onLiveNotificationDismissed threw: ${it.message}") }
             }
         }
 
@@ -1550,6 +1560,7 @@ class DashX {
             }
 
             pendingTerminations.forEach { it() }
+            applicationContext()?.let { LiveNotificationManager.syncHolds(it) }
             if (keepsSession) supersededLoad?.complete(token)
             realtimeRuntime?.onIdentityChanged() ?: run {
                 // T0 with waiting leases and no runtime yet: the coordinator connects on demand.
@@ -1650,6 +1661,7 @@ class DashX {
 
             pendingTerminations.forEach { it() }
             replacedLoad?.complete(null)
+            applicationContext()?.let { LiveNotificationManager.syncHolds(it) }
             if (awaitsStoredToken) {
                 // Not once the load has finished: it has published where the stored token left things.
                 publishDirectIf(ConnectionState.Connecting) {
@@ -3626,17 +3638,29 @@ class DashX {
 
         /**
          * Shows a Live Notification the app starts itself, and records it in DashX for the identified user
-         * so the server can update and end it on this device. Runs for 8 hours unless ended.
+         * so the server can update and end it on this device. Runs for 8 hours unless ended. Shows
+         * nothing while the user's dismissal holds [notificationKey] on this device.
          */
         @JvmOverloads
         fun startLiveNotification(
             notificationKey: String,
             notificationType: String,
             state: JsonObject,
-            attributes: JsonObject? = null
+            attributes: JsonObject? = null,
+            options: DashXLiveNotificationOptions = DashXLiveNotificationOptions.DEFAULT
         ) {
             val context = context ?: return DashXLog.e(tag, "configure() must be called before startLiveNotification()")
-            LiveNotificationManager.start(context, notificationKey, notificationType, state, attributes)
+            options.invalidReason?.let { return DashXLog.e(tag, "startLiveNotification(): $it") }
+            LiveNotificationManager.start(context, notificationKey, notificationType, state, attributes, options)
+        }
+
+        /**
+         * Whether the user dismissed [notificationKey] on this device: a dismissal holds the key, or
+         * the user dismissed its latest run, which has not ended since. False before [configure].
+         */
+        fun isLiveNotificationDismissed(notificationKey: String): Boolean {
+            val context = context ?: return false
+            return LiveNotificationManager.isDismissed(context, notificationKey)
         }
 
         /** Shows a new [state] for a Live Notification on this device only; DashX is not told. */
