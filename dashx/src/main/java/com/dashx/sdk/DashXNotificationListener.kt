@@ -32,4 +32,10 @@ interface DashXNotificationListener {
     fun onNotificationClicked(payload: DashXPayload, action: NavigationAction?): Boolean = false
 
     fun onNotificationDismissed(payload: DashXPayload) {}
+
+    /**
+     * Called once each time the user dismisses a Live Notification. [liveNotificationId] names its
+     * run, or is null for a card the app started that DashX has not recorded yet.
+     */
+    fun onLiveNotificationDismissed(notificationKey: String, liveNotificationId: String?) {}
 }

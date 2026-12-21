@@ -2,6 +2,32 @@
 
 All notable changes to `dashx-android` are documented in this file. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [1.10.0] — 2026-12-21
+
+### Added
+
+- **Dismissals that hold a notification key.** A Live Notification whose `dismissalScope` is
+  `KEY` stays off the device once the user dismisses it: no later run of its key shows there,
+  whoever starts it, until the sender ends the key, the hold's `dismissalHoldSeconds` (30 days by
+  default) pass, or the user signs out. The SDK checks its holds with DashX when the app comes to
+  the foreground and when the identity is set. A start of a held key shows nothing.
+- `DashX.startLiveNotification` takes `DashXLiveNotificationOptions`, with `dismissalScope` and
+  `dismissalHoldSeconds`, used when DashX creates the run. Existing calls are unchanged.
+- `DashX.isLiveNotificationDismissed(notificationKey)`: whether a hold is active for the key on this
+  device, or the user dismissed its latest run and that run has not ended since.
+- `DashXNotificationListener.onLiveNotificationDismissed(notificationKey, liveNotificationId)`,
+  called once for each Live Notification the user dismisses.
+- **Live Notifications shown only while the app is away.** A Live Notification with `presence`
+  `WHILE_AWAY` is not shown while the app is in the foreground, and any card already showing for
+  its key is removed. Once the app goes to the background, its latest revision is shown, unless it
+  ended, expired or was dismissed.
+- `DashXLiveNotification.dismissalScope`, `dismissalHoldSeconds` and `presence`.
+
+### Fixed
+
+- A running Live Notification the system removes at `expiresAt` is no longer reported to DashX as
+  dismissed by the user.
+
 ## [1.9.0] — 2026-12-12
 
 ### Added

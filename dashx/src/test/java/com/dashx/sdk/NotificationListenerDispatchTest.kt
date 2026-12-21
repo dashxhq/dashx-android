@@ -30,6 +30,25 @@ class NotificationListenerDispatchTest {
 
         override fun onNotificationDismissed(payload: DashXPayload) =
             throw IllegalStateException("host listener failed")
+
+        override fun onLiveNotificationDismissed(notificationKey: String, liveNotificationId: String?) =
+            throw IllegalStateException("host listener failed")
+    }
+
+    @Test
+    fun liveDismissal_aThrowingListener_doesNotEscape_andLaterListenersStillRun() {
+        val dismissed = mutableListOf<Pair<String, String?>>()
+        register(throwing)
+        register(object : DashXNotificationListener {
+            override fun onLiveNotificationDismissed(notificationKey: String, liveNotificationId: String?) {
+                dismissed += notificationKey to liveNotificationId
+            }
+        })
+
+        DashX.dispatchLiveNotificationDismissed("order_1", "run-1")
+        DashX.dispatchLiveNotificationDismissed("order_2", null)
+
+        assertEquals(listOf("order_1" to "run-1", "order_2" to null), dismissed)
     }
 
     @Test

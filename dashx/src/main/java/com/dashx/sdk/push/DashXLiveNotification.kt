@@ -32,6 +32,9 @@ data class DashXLiveNotification(
     val dismissPolicy: DashXLiveNotificationDismissPolicy? = null,
     /** The run this revision belongs to; absent for a Live Notification the app started itself. */
     val liveNotificationId: String? = null,
+    val dismissalScope: DashXLiveNotificationDismissalScope = DashXLiveNotificationDismissalScope.RUN,
+    val dismissalHoldSeconds: Int? = null,
+    val presence: DashXLiveNotificationPresence = DashXLiveNotificationPresence.ALWAYS,
 ) {
     @Serializable
     enum class Event { START, UPDATE, END }
@@ -95,6 +98,40 @@ data class DashXLiveNotificationDismissPolicy(
 
         @JvmStatic
         fun afterSeconds(seconds: Int) = DashXLiveNotificationDismissPolicy(Kind.AFTER_SECONDS, seconds)
+    }
+}
+
+/** What a user's dismissal of a Live Notification hides: its run only, or every run of its key on this device. */
+@Serializable
+enum class DashXLiveNotificationDismissalScope { RUN, KEY }
+
+/** Whether a Live Notification shows while the app is in the foreground too, or only while it is away. */
+@Serializable
+enum class DashXLiveNotificationPresence { ALWAYS, WHILE_AWAY }
+
+/**
+ * Options for a Live Notification the app starts. They apply when DashX creates the run, and are
+ * ignored when the start joins a run already running for the key.
+ *
+ * [dismissalHoldSeconds] needs [DashXLiveNotificationDismissalScope.KEY], and is from 1 to 2,592,000
+ * (30 days); without it a hold lasts 30 days unless the key ends first.
+ */
+data class DashXLiveNotificationOptions @JvmOverloads constructor(
+    val dismissalScope: DashXLiveNotificationDismissalScope = DashXLiveNotificationDismissalScope.RUN,
+    val dismissalHoldSeconds: Int? = null,
+) {
+    internal val invalidReason: String?
+        get() = when {
+            dismissalHoldSeconds == null -> null
+            dismissalScope != DashXLiveNotificationDismissalScope.KEY -> "dismissalHoldSeconds requires the KEY dismissal scope"
+            dismissalHoldSeconds !in 1..MAX_DISMISSAL_HOLD_SECONDS -> "dismissalHoldSeconds must be from 1 to $MAX_DISMISSAL_HOLD_SECONDS"
+            else -> null
+        }
+
+    companion object {
+        const val MAX_DISMISSAL_HOLD_SECONDS = 2_592_000
+
+        @JvmField val DEFAULT = DashXLiveNotificationOptions()
     }
 }
 
